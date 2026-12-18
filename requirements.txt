@@ -32,3 +32,6 @@ asgiref==3.13.0
 secp256k1==0.14.0
 idna==3.21
 redis==8.2.0
+
+# AES-GCM at-rest encryption for Order.xmr_frost_state (Bounty #141)
+cryptography>=43,<52

@@ -214,6 +214,8 @@ class Order(models.Model):
         default=None,
         blank=True,
     )  # unique = True, a taker can only take one order
+    # MoneroSouk/Bounty#141 2-of-3 FROST escrow state, AES-GCM encrypted envelope
+    xmr_frost_state = models.JSONField(default=dict, blank=True)
 
     # When collaborative cancel is needed and one partner has cancelled.
     maker_asked_cancel = models.BooleanField(default=False, null=False)

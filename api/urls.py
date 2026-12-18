@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView
 
 from chat.views import ChatView
@@ -42,4 +42,5 @@ urlpatterns = [
     path("notifications/", NotificationsView.as_view(), name="notifications"),
     path("review/", ReviewView.as_view(), name="review"),
     path("federation/", FederationView.as_view({"get": "get"}), name="federation"),
+    path("xmr/", include("api.xmr_escrow.views")),
 ]

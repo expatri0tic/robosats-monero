@@ -1,0 +1,56 @@
+# Standalone Monero stagenet stack for Bounty #141 development.
+# Upstream docker-compose.yml is left untouched (it still expects lnd/bitcoind
+# for Lightning orders). Run this file instead for XMR escrow testing:
+#   COORDINATOR_FROST_SEED=... COORDINATOR_DB_AEAD_KEY=... \
+#     docker compose -f docker-compose.stagenet.yml up
+version: "3.9"
+services:
+  monerod:
+    image: sethsimmons/simple-monerod:latest
+    container_name: xmr-stagenet-monerod
+    restart: unless-stopped
+    command: --stagenet --restricted-rpc --rpc-bind-ip 0.0.0.0 --confirm-external-bind --non-interactive
+    volumes:
+      - monerodata:/home/monero/.bitmonero
+
+  redis:
+    image: redis:6.2.6
+    container_name: xmr-stagenet-redis
+    restart: always
+    volumes:
+      - redisdata:/data
+
+  backend:
+    build:
+      context: .
+      args:
+        DEVELOPMENT: True
+    image: backend-image
+    container_name: xmr-stagenet-django
+    restart: always
+    depends_on:
+      - monerod
+      - redis
+    environment:
+      DEVELOPMENT: True
+      XMR_MONEROD_RPC_URL: http://monerod:38081
+      XMR_NODE_BIN: node
+      COORDINATOR_FROST_SEED: ${COORDINATOR_FROST_SEED:?set 64-hex master seed}
+      COORDINATOR_DB_AEAD_KEY: ${COORDINATOR_DB_AEAD_KEY:?set 32-byte AEAD key}
+      COORDINATOR_DISPUTE_TOKEN: ${COORDINATOR_DISPUTE_TOKEN:?set staff dispute token}
+    volumes:
+      - .:/usr/src/robosats
+    ports:
+      - "8000:8000"
+    command: python3 -u manage.py runserver 0.0.0.0:8000
+
+  frontend:
+    build: ./frontend
+    container_name: xmr-stagenet-frontend
+    restart: always
+    ports:
+      - "3000:3000"
+
+volumes:
+  monerodata:
+  redisdata:

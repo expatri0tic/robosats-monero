@@ -59,6 +59,26 @@ console.log("address:", addr1);
 console.log("address agree:", addr1 === fin3.depositAddress);
 if (fin1.groupPubHex !== fin3.groupPubHex || addr1 !== fin3.depositAddress) process.exit(1);
 
+// Coordinator only keeps R1 + the two plaintext edges addressed to 3. Prove
+// that is enough to finalize and that peer-to-peer edges are not needed.
+const allPackets = [];
+for (const p of [1, 2]) for (let i = 0; i < r2[p].r2Hex.length; i += 200) allPackets.push(r2[p].r2Hex.slice(i, i + 200));
+for (let i = 0; i < r2[3].r2Hex.length; i += 200) allPackets.push(r2[3].r2Hex.slice(i, i + 200));
+const coordPackets = allPackets.filter((h) => Buffer.from(h, "hex").readUInt16LE(2) === 3);
+if (coordPackets.length !== 2) throw new Error("expected exactly 2 coordinator-bound packets");
+const fin3Subset = await runOp({
+  op: "DKG_FINALIZE", index: 3, r1SeedHex: r1Seed[3], r2SeedHex: r2Seed[3],
+  idPrivHex: coordIdPriv, r1Hex, pinsHex, r2Hex: coordPackets.join(""), network: 1
+}, abi);
+if (fin3Subset.groupPubHex !== fin1.groupPubHex || fin3Subset.depositAddress !== addr1) {
+  throw new Error("coordinator subset finalize disagrees");
+}
+if (fin3Subset.keysHex === fin1.keysHex) {
+  throw new Error("coordinator keys collided with trader keys");
+}
+console.log("coordinator state needs only coordinator-bound edges: true");
+console.log("coordinator keys distinct from maker/taker: true");
+
 // --- TX ceremony with coalition [1, 3] (coordinator co-signs, dispute shape) ---
 const recipient = addr1; // send back to the escrow address for the dry run
 const { inputsHex } = await abi.call("TEST_INPUT", { groupPubHex: fin1.groupPubHex, seed: 42 });
