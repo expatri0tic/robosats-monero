@@ -17,7 +17,11 @@ export const SIGNER_OPS = new Set([
   "SIGN_COMPLETE",
   "TX_PREPROCESS",
   "TX_SHARE",
-  "TX_COMPLETE"
+  "TX_COMPLETE",
+  "SECP_XONLY_PUB",
+  "BIP340_SIGN",
+  "BIP340_VERIFY",
+  "SECP_ECDH"
 ]);
 
 function hexToBytes(hex) {
@@ -201,13 +205,15 @@ export function createSignerAbi(e) {
         txKeys.push(toHex(out.subarray(off, off + 32)));
         off += 32;
       }
-      if (off !== out.length) throw new Error("BUILD_TX_BAD_LENGTH");
+      if (off + 32 !== out.length) throw new Error("BUILD_TX_BAD_LENGTH");
+      const txLockDigestHex = toHex(out.subarray(off, off + 32));
       return {
         minerFee: minerFee.toString(),
         principal: principal.toString(),
         tip: tipAmount.toString(),
         txHex,
-        txKeys
+        txKeys,
+        txLockDigestHex
       };
     }
     if (op === "SIGN_PREPROCESS") {
@@ -246,8 +252,12 @@ export function createSignerAbi(e) {
       const keys = hexToBytes(payload.keysHex);
       const tx = hexToBytes(payload.txHex);
       const seed = hexToBytes(payload.seedHex);
-      const out = abiCall([keys, tx, seed], 8192, (ex, p, o, cap) =>
-        ex.xmr_tx_preprocess(p[0], keys.length, p[1], tx.length, p[2], seed.length, o, cap)
+      const expected = payload.txLockDigestHex ? hexToBytes(payload.txLockDigestHex) : new Uint8Array(0);
+      const out = abiCall([keys, tx, seed, expected], 8192, (ex, p, o, cap) =>
+        ex.xmr_tx_preprocess(
+          p[0], keys.length, p[1], tx.length, p[2], seed.length,
+          p[3], expected.length, o, cap
+        )
       );
       return { handle: u32le(out, 0), preprocessHex: toHex(out.subarray(4)) };
     }
@@ -264,6 +274,52 @@ export function createSignerAbi(e) {
         ex.xmr_tx_complete(payload.handle, p[0], shares.length, o, cap)
       );
       return { txidHex: toHex(out.subarray(0, 32)), txHex: toHex(out.subarray(32)) };
+    }
+    if (op === "SECP_XONLY_PUB") {
+      const sk = hexToBytes(payload.skHex);
+      const out = abiCall([sk], 64, (ex, p, o, cap) => ex.xmr_secp_xonly_pub(p[0], sk.length, o, cap));
+      return { pubHex: toHex(out) };
+    }
+    if (op === "BIP340_SIGN") {
+      const sk = hexToBytes(payload.skHex);
+      const msg = hexToBytes(payload.msgHex);
+      const aux = hexToBytes(payload.auxHex);
+      const out = abiCall([sk, msg, aux], 128, (ex, p, o, cap) =>
+        ex.xmr_bip340_sign(p[0], sk.length, p[1], msg.length, p[2], aux.length, o, cap)
+      );
+      return { sigHex: toHex(out) };
+    }
+    if (op === "BIP340_VERIFY") {
+      const pub = hexToBytes(payload.pubHex);
+      const msg = hexToBytes(payload.msgHex);
+      const sig = hexToBytes(payload.sigHex);
+      const allocated = [];
+      const ptrs = [];
+      try {
+        for (const b of [pub, msg, sig]) {
+          if (!b.length) { ptrs.push(0); continue; }
+          const p = e.xalloc(b.length);
+          if (!p) throw new Error("XALLOC_FAILED");
+          allocated.push([p, b.length]);
+          new Uint8Array(e.memory.buffer, p, b.length).set(b);
+          ptrs.push(p);
+        }
+        const r = e.xmr_bip340_verify(ptrs[0], pub.length, ptrs[1], msg.length, ptrs[2], sig.length);
+        if (r < 0) throw new Error(`WASM_ABI_ERROR:${r}`);
+        return { valid: r === 1 };
+      } finally {
+        for (const [p, len] of allocated) {
+          try { e.xfree(p, len); } catch (_) { /* best-effort free */ }
+        }
+      }
+    }
+    if (op === "SECP_ECDH") {
+      const sk = hexToBytes(payload.skHex);
+      const peer = hexToBytes(payload.peerPubHex);
+      const out = abiCall([sk, peer], 64, (ex, p, o, cap) =>
+        ex.xmr_secp_ecdh(p[0], sk.length, p[1], peer.length, o, cap)
+      );
+      return { sharedHex: toHex(out) };
     }
     throw new Error(`UNKNOWN_SIGNER_OP: ${op}`);
   }

@@ -68,19 +68,19 @@ const built = await abi.call("BUILD_TX", {
 });
 const pre1 = await abi.call("TX_PREPROCESS", { keysHex: fin1.keysHex, txHex: built.txHex, seedHex: hx(32) });
 const preSeed3 = hx(32);
-const pre3 = (await runOp({ op: "TX_PREPROCESS", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3 }, abi)).preprocessHex;
+const pre3 = (await runOp({ op: "TX_PREPROCESS", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3, txLockDigestHex: built.txLockDigestHex }, abi)).preprocessHex;
 const share1 = await abi.call("TX_SHARE", {
   handle: pre1.handle, others: [{ participant: 3, bytesHex: pre3 }]
 });
 const share3 = (await runOp({
-  op: "TX_SHARE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3,
+  op: "TX_SHARE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3, txLockDigestHex: built.txLockDigestHex,
   others: [{ participant: 1, bytesHex: pre1.preprocessHex }]
 }, abi)).shareHex;
 const done1 = await abi.call("TX_COMPLETE", {
   handle: pre1.handle, shares: [{ participant: 3, bytesHex: share3 }]
 });
 const done3 = await runOp({
-  op: "TX_COMPLETE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3,
+  op: "TX_COMPLETE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3, txLockDigestHex: built.txLockDigestHex,
   others: [{ participant: 1, bytesHex: pre1.preprocessHex }],
   shares: [{ participant: 1, bytesHex: share1.shareHex }]
 }, abi);

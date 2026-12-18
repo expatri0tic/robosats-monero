@@ -94,6 +94,7 @@ struct Built {
   tip: u64,
   txblob: Vec<u8>,
   tx_keys: Vec<[u8; 32]>,
+  lock_digest: [u8; 32],
 }
 
 fn parse_build(out: &[u8]) -> Built {
@@ -104,12 +105,14 @@ fn parse_build(out: &[u8]) -> Built {
   let tx_len = u32::from_le_bytes(out[25 .. 29].try_into().unwrap()) as usize;
   let txblob = out[29 .. 29 + tx_len].to_vec();
   let nkeys = u32::from_le_bytes(out[29 + tx_len .. 33 + tx_len].try_into().unwrap()) as usize;
-  assert_eq!(out.len(), 33 + tx_len + nkeys * 32);
+  assert_eq!(out.len(), 33 + tx_len + nkeys * 32 + 32);
   let mut tx_keys = Vec::new();
   for i in 0 .. nkeys {
     tx_keys.push(out[33 + tx_len + i * 32 .. 33 + tx_len + (i + 1) * 32].try_into().unwrap());
   }
-  Built { miner_fee, principal, tip, txblob, tx_keys }
+  let d0 = 33 + tx_len + nkeys * 32;
+  let lock_digest = out[d0 .. d0 + 32].try_into().unwrap();
+  Built { miner_fee, principal, tip, txblob, tx_keys, lock_digest }
 }
 
 fn sign_tx(
@@ -120,7 +123,7 @@ fn sign_tx(
   let mut handles = Vec::new();
   let mut pps: Vec<(u16, Vec<u8>)> = Vec::new();
   for (blob, id) in keys {
-    let out = abi::tx_preprocess(blob, txblob, &seed32(rng))?;
+    let out = abi::tx_preprocess(blob, txblob, &seed32(rng), &[])?;
     handles.push((u32::from_le_bytes(out[0 .. 4].try_into().unwrap()), *id));
     pps.push((*id, out[4 ..].to_vec()));
   }
@@ -193,10 +196,29 @@ fn abi_v5_build_and_sign_stagenet_style_tx() {
   assert!(built.miner_fee < built.principal / 100, "fee must be sane");
   assert_eq!(built.tx_keys.len(), 1);
   assert_ne!(built.tx_keys[0], [0u8; 32]);
+  assert_ne!(built.lock_digest, [0u8; 32], "txLockDigest must be present");
+
+  // txLockDigest parity: matches on the right digest, rejects a mismatch.
+  let pp_ok = abi::tx_preprocess(
+    &d.keys[0],
+    &built.txblob,
+    &seed32(&mut rng),
+    &built.lock_digest,
+  )
+  .unwrap();
+  assert!(!pp_ok.is_empty());
+  let mut wrong_digest = built.lock_digest;
+  wrong_digest[0] ^= 0x01;
+  let err = abi::tx_preprocess(&d.keys[0], &built.txblob, &seed32(&mut rng), &wrong_digest)
+    .unwrap_err();
+  assert_eq!(err, abi::E_CRYPTO);
+  let err = abi::tx_preprocess(&d.keys[0], &built.txblob, &seed32(&mut rng), &[0u8; 31])
+    .unwrap_err();
+  assert_eq!(err, abi::E_ARGS);
 
   // Every party can preprocess the same blob; blobs are same length, distinct.
-  let h0 = abi::tx_preprocess(&d.keys[0], &built.txblob, &seed32(&mut rng)).unwrap();
-  let h1 = abi::tx_preprocess(&d.keys[1], &built.txblob, &seed32(&mut rng)).unwrap();
+  let h0 = abi::tx_preprocess(&d.keys[0], &built.txblob, &seed32(&mut rng), &[]).unwrap();
+  let h1 = abi::tx_preprocess(&d.keys[1], &built.txblob, &seed32(&mut rng), &[]).unwrap();
   assert_eq!(h0[4 ..].len(), h1[4 ..].len());
   assert_ne!(h0[4 ..], h1[4 ..], "preprocess carries per-party nonce material");
   drop((h0, h1));
@@ -265,7 +287,7 @@ fn abi_v5_build_and_sign_stagenet_style_tx() {
   // 1-of-3 must fail, and a tampered tx blob must not parse.
   assert!(sign_tx(&[(&d.keys[0], 1)], &built.txblob, &mut rng).is_err());
   let bad = built.txblob[.. built.txblob.len() - 9].to_vec();
-  let err = abi::tx_preprocess(&d.keys[0], &bad, &seed32(&mut rng));
+  let err = abi::tx_preprocess(&d.keys[0], &bad, &seed32(&mut rng), &[]);
   assert!(err.is_err(), "truncated SignableTransaction must fail closed");
 
   // Tip path: 100 bps produces a second payment address + smaller recipient net.
@@ -277,6 +299,9 @@ fn abi_v5_build_and_sign_stagenet_style_tx() {
   let tipped = parse_build(&out);
   assert_eq!(tipped.tip, built.principal / 100);
   assert_eq!(tipped.tx_keys.len(), 1);
+  assert_ne!(tipped.lock_digest, built.lock_digest, "payout-tier change alters lock");
+  abi::tx_preprocess(&d.keys[0], &tipped.txblob, &seed32(&mut rng), &tipped.lock_digest)
+    .expect("tipped tx accepts its own digest");
   assert_eq!(tipped.txblob[0], 6, "SignableTransaction begins with RctType byte");
   assert_eq!(built.txblob[0], 6);
   assert!(tipped.txblob.len() > built.txblob.len(), "extra tip output grows the tx");
@@ -304,6 +329,22 @@ fn abi_v5_build_and_sign_stagenet_style_tx() {
     16, 1, &ovk, &inputs, recipient.as_bytes(), &[], 0, deposit.as_bytes(), 20_000, 10_000,
   )
   .unwrap();
-  assert_eq!(parse_build(&out_again).tx_keys[0], built.tx_keys[0]);
+  let again = parse_build(&out_again);
+  assert_eq!(again.tx_keys[0], built.tx_keys[0]);
+  assert_eq!(again.lock_digest, built.lock_digest, "lock digest is deterministic");
   assert_eq!(hexs(&built.tx_keys[0]).len(), 64);
+
+  // A different recipient changes the lock digest (and the tx payload).
+  let other = fx["recipient_address_alt"].as_str().unwrap_or(recipient);
+  if other != recipient {
+    let alt = abi::build_tx(
+      16, 1, &ovk, &inputs, other.as_bytes(), &[], 0, deposit.as_bytes(), 20_000, 10_000,
+    )
+    .unwrap();
+    let alt = parse_build(&alt);
+    assert_ne!(alt.lock_digest, built.lock_digest);
+    let err = abi::tx_preprocess(&d.keys[0], &alt.txblob, &seed32(&mut rng), &built.lock_digest)
+      .unwrap_err();
+    assert_eq!(err, abi::E_CRYPTO);
+  }
 }

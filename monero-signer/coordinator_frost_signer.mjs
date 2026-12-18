@@ -85,7 +85,8 @@ export async function runOp(req, abi) {
       const pre = call("TX_PREPROCESS", {
         keysHex: req.keysHex,
         txHex: req.txHex,
-        seedHex: req.seedHex
+        seedHex: req.seedHex,
+        txLockDigestHex: req.txLockDigestHex
       });
       return { preprocessHex: pre.preprocessHex };
     }
@@ -93,7 +94,8 @@ export async function runOp(req, abi) {
       const pre = call("TX_PREPROCESS", {
         keysHex: req.keysHex,
         txHex: req.txHex,
-        seedHex: req.seedHex
+        seedHex: req.seedHex,
+        txLockDigestHex: req.txLockDigestHex
       });
       const share = call("TX_SHARE", { handle: pre.handle, others: req.others });
       return { shareHex: share.shareHex };
@@ -102,7 +104,8 @@ export async function runOp(req, abi) {
       const pre = call("TX_PREPROCESS", {
         keysHex: req.keysHex,
         txHex: req.txHex,
-        seedHex: req.seedHex
+        seedHex: req.seedHex,
+        txLockDigestHex: req.txLockDigestHex
       });
       // tx_share moves the session from Preprocessed -> Signing; replay it so
       // TX_COMPLETE sees the state it expects.

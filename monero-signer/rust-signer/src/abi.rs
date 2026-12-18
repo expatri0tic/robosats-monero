@@ -27,6 +27,7 @@ use std::sync::Mutex;
 
 use dalek_ff_group::{EdwardsPoint as DPoint, Scalar as DScalar};
 use frost::curve::{Ed25519, Group as _};
+use k256::schnorr::{Signature as SchnorrSignature, SigningKey, VerifyingKey};
 use frost::dkg::{Interpolation, Participant, ThresholdKeys, ThresholdParams};
 use frost::sign::{
   AlgorithmMachine, AlgorithmSignatureMachine, AlgorithmSignMachine, Preprocess,
@@ -34,6 +35,7 @@ use frost::sign::{
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng as _;
+use sha2::{Digest as _, Sha256};
 use transcript::{RecommendedTranscript, Transcript as _};
 use zeroize::Zeroizing;
 
@@ -53,7 +55,7 @@ use crate::{
   verify_pok, verify_share, IdSig, IdentityKey, Pok,
 };
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 pub const E_ARGS: i32 = -1;
 pub const E_FORMAT: i32 = -2;
@@ -462,6 +464,57 @@ pub fn encode_address(net: u32, spend_pub: &[u8], view_scalar_b: &[u8]) -> Resul
   Ok(addr.to_string().into_bytes())
 }
 
+/// secp256k1 x-only public key (BIP-340 even-Y normalization).
+pub fn secp_xonly_pub(sk: &[u8]) -> Result<Vec<u8>, i32> {
+  if sk.len() != 32 {
+    return Err(E_ARGS);
+  }
+  let sk = SigningKey::from_bytes(sk).map_err(|_| E_FORMAT)?;
+  Ok(sk.verifying_key().to_bytes().to_vec())
+}
+
+/// BIP-340 Schnorr signature over a 32-byte message with 32-byte aux rand.
+pub fn bip340_sign(sk: &[u8], msg: &[u8], aux_rand: &[u8]) -> Result<Vec<u8>, i32> {
+  if sk.len() != 32 || msg.len() != 32 || aux_rand.len() != 32 {
+    return Err(E_ARGS);
+  }
+  let sk = SigningKey::from_bytes(sk).map_err(|_| E_FORMAT)?;
+  let aux: [u8; 32] = aux_rand.try_into().map_err(|_| E_ARGS)?;
+  let sig = sk.sign_raw(msg, &aux).map_err(|_| E_CRYPTO)?;
+  Ok(sig.to_bytes().to_vec())
+}
+
+/// BIP-340 verify: 1 valid, 0 invalid, negative = format/arg error.
+pub fn bip340_verify(pub_xonly: &[u8], msg: &[u8], sig: &[u8]) -> i32 {
+  if pub_xonly.len() != 32 || msg.len() != 32 || sig.len() != 64 {
+    return E_ARGS;
+  }
+  let vk = match VerifyingKey::from_bytes(pub_xonly) {
+    Ok(v) => v,
+    Err(_) => return E_FORMAT,
+  };
+  let sig = match SchnorrSignature::try_from(sig) {
+    Ok(s) => s,
+    Err(_) => return E_FORMAT,
+  };
+  if vk.verify_raw(msg, &sig).is_ok() {
+    1
+  } else {
+    0
+  }
+}
+
+/// secp256k1 ECDH raw shared x-coordinate (unhashed, for NIP-44 v2).
+pub fn secp_ecdh(sk: &[u8], peer_pub_xonly: &[u8]) -> Result<Vec<u8>, i32> {
+  if sk.len() != 32 || peer_pub_xonly.len() != 32 {
+    return Err(E_ARGS);
+  }
+  let secret = k256::SecretKey::from_slice(sk).map_err(|_| E_FORMAT)?;
+  let peer = VerifyingKey::from_bytes(peer_pub_xonly).map_err(|_| E_FORMAT)?;
+  let shared = k256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+  Ok(shared.raw_secret_bytes().to_vec())
+}
+
 /// Parse `u32 n | n * (u32 ring_count | ring recs | u32 real_index
 /// | key_offset 32 | mask 32 | u64 amount)` into `OutputWithDecoys`.
 fn parse_build_inputs(buf: &[u8]) -> Result<Vec<OutputWithDecoys>, i32> {
@@ -536,6 +589,182 @@ fn parse_build_inputs(buf: &[u8]) -> Result<Vec<OutputWithDecoys>, i32> {
   Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// txLockDigest (withheld-tx retry lock parity; lock authority lives in JS/IDB)
+// ---------------------------------------------------------------------------
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+  let mut h = Sha256::new();
+  h.update(data);
+  h.finalize().into()
+}
+
+/// Hash funding inputs only: key, key_offset, commitment and amount per input;
+/// decoys are deliberately excluded so a retry with fresh decoys keeps the
+/// same lock while swapped funding inputs change it.
+fn input_set_hash(inputs: &[OutputWithDecoys]) -> [u8; 32] {
+  let mut records: Vec<[u8; 32]> = Vec::with_capacity(inputs.len());
+  for input in inputs {
+    let mut rec = Vec::with_capacity(32 + 32 + 32 + 8);
+    rec.extend_from_slice(&input.key().compress().to_bytes());
+    let ko: DScalar = input.key_offset().into();
+    rec.extend_from_slice(&ko.to_bytes());
+    rec.extend_from_slice(&input.commitment().commit().compress().to_bytes());
+    rec.extend_from_slice(&input.commitment().amount.to_le_bytes());
+    records.push(sha256_bytes(&rec));
+  }
+  records.sort();
+  let mut h = Sha256::new();
+  h.update(b"xmr-input-set-v1");
+  h.update((records.len() as u32).to_le_bytes());
+  for r in records {
+    h.update(r);
+  }
+  h.finalize().into()
+}
+
+fn push_lp(h: &mut Sha256, bytes: &[u8]) {
+  h.update((bytes.len() as u32).to_le_bytes());
+  h.update(bytes);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tx_lock_digest_from_parts(
+  input_hash: &[u8; 32],
+  recipient: &str,
+  principal: u64,
+  tip: u64,
+  tip_bps: u32,
+  miner_fee: u64,
+  change: &str,
+  ovk: &[u8; 32],
+  hf: u32,
+  net: u32,
+) -> [u8; 32] {
+  let ovk_hash = sha256_bytes(ovk);
+  let mut h = Sha256::new();
+  h.update(b"xmr-tx-lock-v1");
+  h.update(input_hash);
+  push_lp(&mut h, recipient.as_bytes());
+  h.update(principal.to_le_bytes());
+  h.update(tip.to_le_bytes());
+  h.update(tip_bps.to_le_bytes());
+  h.update(miner_fee.to_le_bytes());
+  push_lp(&mut h, change.as_bytes());
+  h.update(ovk_hash);
+  h.update(hf.to_le_bytes());
+  h.update(net.to_le_bytes());
+  h.update(1u32.to_le_bytes()); // lock schema version
+  h.finalize().into()
+}
+
+fn effective_tip_bps(principal: u64, tip: u64) -> u32 {
+  if tip == 0 || principal == 0 {
+    0
+  } else {
+    ((u128::from(tip) * 10_000) / u128::from(principal)) as u32
+  }
+}
+
+fn net_id(network: Network) -> u32 {
+  match network {
+    Network::Mainnet => 0,
+    Network::Stagenet => 1,
+    Network::Testnet => 2,
+  }
+}
+
+/// Recompute the lock digest from a serialized `SignableTransaction`.
+/// `ev` is the matching decoded tx (used only for `necessary_fee()`).
+fn tx_lock_digest_from_txblob(txblob: &[u8], ev: &SignableTransaction) -> Result<[u8; 32], i32> {
+  use monero_wallet::io::{read_byte, read_bytes, read_u64, read_vec, VarInt};
+  let mut cur = txblob;
+  let rct = read_byte(&mut cur).map_err(|_| E_FORMAT)?;
+  let hf = match rct {
+    5 => 14u32,
+    6 => 16u32,
+    _ => return Err(E_FORMAT),
+  };
+  let ovk: [u8; 32] = read_bytes(&mut cur).map_err(|_| E_FORMAT)?;
+  let n_in: u64 = VarInt::read(&mut cur).map_err(|_| E_FORMAT)?;
+  if n_in == 0 || n_in > 8 {
+    return Err(E_FORMAT);
+  }
+  let mut inputs = Vec::with_capacity(n_in as usize);
+  for _ in 0 .. n_in {
+    inputs.push(OutputWithDecoys::read(&mut cur).map_err(|_| E_FORMAT)?);
+  }
+  let n_pay: u64 = VarInt::read(&mut cur).map_err(|_| E_FORMAT)?;
+  if n_pay < 2 || n_pay > 16 {
+    return Err(E_FORMAT);
+  }
+  let mut pays: Vec<(MoneroAddress, u64)> = Vec::new();
+  let mut change_addr: Option<MoneroAddress> = None;
+  for _ in 0 .. n_pay {
+    let kind = read_byte(&mut cur).map_err(|_| E_FORMAT)?;
+    let addr_bytes = match kind {
+      0 => read_vec(|r| read_byte(r), Some(256), &mut cur).map_err(|_| E_FORMAT)?,
+      1 => read_vec(|r| read_byte(r), Some(256), &mut cur).map_err(|_| E_FORMAT)?,
+      2 | 3 => {
+        let _spend: [u8; 32] = read_bytes(&mut cur).map_err(|_| E_FORMAT)?;
+        let _view: [u8; 32] = read_bytes(&mut cur).map_err(|_| E_FORMAT)?;
+        read_vec(|r| read_byte(r), Some(256), &mut cur).map_err(|_| E_FORMAT)?
+      }
+      _ => return Err(E_FORMAT),
+    };
+    let s = std::str::from_utf8(&addr_bytes).map_err(|_| E_FORMAT)?;
+    let addr = MoneroAddress::from_str_with_unchecked_network(s).map_err(|_| E_FORMAT)?;
+    if kind == 0 {
+      let amt = read_u64(&mut cur).map_err(|_| E_FORMAT)?;
+      pays.push((addr, amt));
+    } else {
+      if change_addr.is_some() {
+        return Err(E_FORMAT);
+      }
+      change_addr = Some(addr);
+    }
+  }
+  // Skip arbitrary data.
+  let n_data: u64 = VarInt::read(&mut cur).map_err(|_| E_FORMAT)?;
+  if n_data > 256 {
+    return Err(E_FORMAT);
+  }
+  for _ in 0 .. n_data {
+    let _part = read_vec(|r| read_byte(r), Some(4096), &mut cur).map_err(|_| E_FORMAT)?;
+  }
+  // FeeRate: per_weight + mask (16 bytes); parsing not needed for the digest.
+  if cur.len() != 16 {
+    return Err(E_FORMAT);
+  }
+  let principal: u64 = inputs
+    .iter()
+    .map(|i| i.commitment().amount)
+    .try_fold(0u64, |a, b| a.checked_add(b))
+    .ok_or(E_FORMAT)?;
+  if pays.is_empty() || pays.len() > 2 {
+    return Err(E_FORMAT);
+  }
+  // Non-change payments: recipient is the larger, tip (if any) is the smaller.
+  pays.sort_by(|a, b| b.1.cmp(&a.1));
+  let (recipient, _) = &pays[0];
+  let tip_amt = if pays.len() == 2 { pays[1].1 } else { 0 };
+  let tip_bps = effective_tip_bps(principal, tip_amt);
+  let input_hash = input_set_hash(&inputs);
+  let change_str = change_addr.map(|a| a.to_string()).unwrap_or_default();
+  Ok(tx_lock_digest_from_parts(
+    &input_hash,
+    &recipient.to_string(),
+    principal,
+    tip_amt,
+    tip_bps,
+    ev.necessary_fee(),
+    &change_str,
+    &ovk,
+    hf,
+    net_id(recipient.network()),
+  ))
+}
+
 /// Build a sweep transaction paying `recipient` the escrow balance minus the
 /// miner fee (and optional voluntary tip, capped at 250 bps, fail-closed).
 ///
@@ -543,8 +772,8 @@ fn parse_build_inputs(buf: &[u8]) -> Result<Vec<OutputWithDecoys>, i32> {
 /// and any remainder (normally zero) goes back there.
 ///
 /// Returns `u8 1 | u64 miner_fee | u64 input_total | u64 tip | u32 tx_len
-/// | SignableTransaction::serialize() | u32 nkeys | nkeys*32` where the keys
-/// are the pre-sign `transaction_keys()` (primary first).
+/// | SignableTransaction::serialize() | u32 nkeys | nkeys*32 | txLockDigest 32`
+/// where the keys are the pre-sign `transaction_keys()` (primary first).
 #[allow(clippy::too_many_arguments)]
 pub fn build_tx(
   hf: u32,
@@ -643,6 +872,22 @@ pub fn build_tx(
   let (tx_key, extra_keys) = tx.transaction_keys();
   let blob = tx.serialize();
 
+  let input_hash = input_set_hash(&inputs);
+  let canonical_hf = if hf == 14 { 14 } else { 16 };
+  let change_str = change_addr.map(|a| a.to_string()).unwrap_or_default();
+  let lock_digest = tx_lock_digest_from_parts(
+    &input_hash,
+    &recipient_addr.to_string(),
+    principal,
+    tip_amt,
+    effective_tip_bps(principal, tip_amt),
+    miner,
+    &change_str,
+    &ovk_arr,
+    canonical_hf,
+    net,
+  );
+
   let mut out = Vec::with_capacity(37 + blob.len() + 4 + 32 * (1 + extra_keys.len()));
   out.push(1u8);
   out.extend_from_slice(&miner.to_le_bytes());
@@ -657,6 +902,7 @@ pub fn build_tx(
     let kb: [u8; 32] = <[u8; 32]>::from((*k).clone());
     out.extend_from_slice(&kb);
   }
+  out.extend_from_slice(&lock_digest);
   Ok(out)
 }
 
@@ -920,11 +1166,27 @@ fn tx_restore(handle: u32, state: TxParty) {
 
 /// Preprocess from a serialized `SignableTransaction` (the output of
 /// `xmr_build_tx`) and this party's `ThresholdKeys`.
+/// `expected_digest` is empty to skip, or 32 bytes to enforce `txLockDigest`
+/// (mismatch returns `E_CRYPTO`).
 /// Returns `u32 handle | TransactionPreprocess bytes`.
-pub fn tx_preprocess(keys_blob: &[u8], txblob: &[u8], seed: &[u8]) -> Result<Vec<u8>, i32> {
+pub fn tx_preprocess(
+  keys_blob: &[u8],
+  txblob: &[u8],
+  seed: &[u8],
+  expected_digest: &[u8],
+) -> Result<Vec<u8>, i32> {
   let mut rng = seed_rng(seed)?;
   let keys = ThresholdKeys::<Ed25519>::read(&mut &keys_blob[..]).map_err(|_| E_FORMAT)?;
   let tx = SignableTransaction::read(&mut &txblob[..]).map_err(|_| E_FORMAT)?;
+  if !expected_digest.is_empty() {
+    if expected_digest.len() != 32 {
+      return Err(E_ARGS);
+    }
+    let got = tx_lock_digest_from_txblob(txblob, &tx)?;
+    if got.as_slice() != expected_digest {
+      return Err(E_CRYPTO);
+    }
+  }
   let machine: TransactionMachine = tx.multisig(keys).map_err(|_| E_CRYPTO)?;
   let (sign_machine, preprocess) = machine.preprocess(&mut rng);
   let bytes = preprocess.serialize();
@@ -1276,6 +1538,8 @@ pub extern "C" fn xmr_tx_preprocess(
   tx_len: u32,
   seed_ptr: u32,
   seed_len: u32,
+  expected_ptr: u32,
+  expected_len: u32,
   out_ptr: u32,
   out_len: u32,
 ) -> i32 {
@@ -1284,6 +1548,7 @@ pub extern "C" fn xmr_tx_preprocess(
       slice(keys_ptr, keys_len),
       slice(tx_ptr, tx_len),
       slice(seed_ptr, seed_len),
+      slice(expected_ptr, expected_len),
     ),
     out_ptr,
     out_len,
@@ -1310,5 +1575,61 @@ pub extern "C" fn xmr_tx_complete(
   out_len: u32,
 ) -> i32 {
   emit(tx_complete(handle, slice(shares_ptr, shares_len)), out_ptr, out_len)
+}
+
+#[no_mangle]
+pub extern "C" fn xmr_secp_xonly_pub(
+  sk_ptr: u32,
+  sk_len: u32,
+  out_ptr: u32,
+  out_len: u32,
+) -> i32 {
+  emit(secp_xonly_pub(slice(sk_ptr, sk_len)), out_ptr, out_len)
+}
+
+#[no_mangle]
+pub extern "C" fn xmr_bip340_sign(
+  sk_ptr: u32,
+  sk_len: u32,
+  msg_ptr: u32,
+  msg_len: u32,
+  aux_ptr: u32,
+  aux_len: u32,
+  out_ptr: u32,
+  out_len: u32,
+) -> i32 {
+  emit(
+    bip340_sign(slice(sk_ptr, sk_len), slice(msg_ptr, msg_len), slice(aux_ptr, aux_len)),
+    out_ptr,
+    out_len,
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn xmr_bip340_verify(
+  pub_ptr: u32,
+  pub_len: u32,
+  msg_ptr: u32,
+  msg_len: u32,
+  sig_ptr: u32,
+  sig_len: u32,
+) -> i32 {
+  bip340_verify(slice(pub_ptr, pub_len), slice(msg_ptr, msg_len), slice(sig_ptr, sig_len))
+}
+
+#[no_mangle]
+pub extern "C" fn xmr_secp_ecdh(
+  sk_ptr: u32,
+  sk_len: u32,
+  peer_ptr: u32,
+  peer_len: u32,
+  out_ptr: u32,
+  out_len: u32,
+) -> i32 {
+  emit(
+    secp_ecdh(slice(sk_ptr, sk_len), slice(peer_ptr, peer_len)),
+    out_ptr,
+    out_len,
+  )
 }
 
