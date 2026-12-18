@@ -8,6 +8,8 @@
 
 RoboSats is a simple and private way to exchange bitcoin for national currencies. Robosats simplifies the peer-to-peer user experience and uses lightning hold invoices to minimize custody and trust requirements. The deterministically generated avatars help users stick to best privacy practices.
 
+> **Monero fork status:** This repository is the RoboSats-Monero fork for Bounty #141. See [XMR_FORK.md](XMR_FORK.md) for the Monero architecture, stagenet setup, verification commands, and remaining Phase C work.
+
 
 <div align="center">
   <img width="75%" src="https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/assets/images/robosats-0.1.1-banner.png">
