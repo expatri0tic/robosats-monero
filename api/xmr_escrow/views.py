@@ -198,6 +198,7 @@ class XmrEscrowRegisterPinView(_ParticipantView):
                 return err
             try:
                 pin_hex = core.clean_hex(request.data.get("pin_hex"), 32, "pin_hex")
+                secp_pub_hex = core.clean_hex(request.data.get("secp_pub_hex"), 32, "secp_pub_hex")
                 req_net = int(request.data.get("network", 1))
                 state = _load_state(order)
             except (core.StateError, core.CryptoError, ValueError, TypeError) as exc:
@@ -219,6 +220,10 @@ class XmrEscrowRegisterPinView(_ParticipantView):
             if state["peer_pins"].get(other) == pin_hex:
                 return Response({"error": "maker and taker pins must differ"}, status=400)
             state["peer_pins"][caller_pid] = pin_hex
+            existing_secp = state.get("peer_secp", {}).get(caller_pid)
+            if existing_secp and existing_secp != secp_pub_hex:
+                return Response({"error": "secp key already locked for participant"}, status=409)
+            state.setdefault("peer_secp", {})[caller_pid] = secp_pub_hex
             state["phase"] = state.get("phase") or "AWAITING_PINS"
             need_init = (
                 "1" in state["peer_pins"]
@@ -496,8 +501,6 @@ class XmrRelaySignatureRoundView(_ParticipantView):
 
 def _monerod(method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     url = f"{MONEROD_RPC_URL}/{method}"
-    if method in ("send_raw_transaction", "get_transactions"):
-        url = f"{MONEROD_RPC_URL}/{method}"
     data = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -509,15 +512,25 @@ def _monerod(method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str,
 
 def _verify_tx(txid_hex: str, tx_hex: Optional[str] = None, broadcast: bool = False) -> None:
     if broadcast and tx_hex:
-        res = _monerod("send_raw_transaction", {"tx_as_hex": tx_hex, "do_not_relay": False})
+        res = _monerod("sendrawtransaction", {"tx_as_hex": tx_hex, "do_not_relay": False})
         if res.get("status") != "OK" or res.get("invalid_input") or res.get("double_spend"):
             raise BridgeError(f"monerod rejected transaction: {res}")
     res = _monerod("get_transactions", {"txs_hashes": [txid_hex], "decode_as_json": False})
+    if res.get("status") != "OK":
+        raise BridgeError(f"get_transactions failed: {res.get('status')}")
+    missed = res.get("missed_tx") or []
+    if txid_hex in missed:
+        raise BridgeError("transaction not found on monerod (missed_tx)")
     txs = res.get("txs") or []
-    if not txs and res.get("status") != "OK":
-        raise BridgeError(f"transaction not found: {res.get('status')}")
-    if not txs:
+    match = None
+    for entry in txs:
+        if isinstance(entry, dict) and str(entry.get("tx_hash", "")).lower() == txid_hex:
+            match = entry
+            break
+    if match is None:
         raise BridgeError("transaction not found on monerod")
+    if not (match.get("in_pool") is True or int(match.get("block_height", 0) or 0) > 0):
+        raise BridgeError("transaction not in pool and not in a block")
 
 
 class XmrCompleteReleaseView(_ParticipantView):
@@ -533,6 +546,13 @@ class XmrCompleteReleaseView(_ParticipantView):
                 return Response({"error": str(exc)}, status=500)
             if state.get("phase") not in ("CLSAG_SIGNING", "DISPUTE", "COMPLETED"):
                 return Response({"error": f"cannot complete in phase {state.get('phase')}"}, status=409)
+            if state.get("phase") == "CLSAG_SIGNING":
+                quorum = [str(q) for q in state.get("signer_quorum", [1, 2])]
+                if not all(q in state.get("tx_preprocess", {}) and q in state.get("tx_shares", {}) for q in quorum):
+                    return Response(
+                        {"error": "both quorum preprocess and share blobs required before completion"},
+                        status=409,
+                    )
             try:
                 txid = core.clean_hex(request.data.get("txid_hex"), 32, "txid_hex")
                 final_tx = core.clean_hex(request.data.get("final_tx_hex"), field_name="final_tx_hex")

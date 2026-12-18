@@ -4,6 +4,7 @@ import BasicMain from './basic/Main';
 import ProMain from './pro/Main';
 import { CssBaseline, Snackbar, Alert, type SnackbarCloseReason } from '@mui/material';
 import HostAlert from './components/HostAlert';
+import TorWasmGuard from './xmr/TorWasmGuard';
 
 import { I18nextProvider } from 'react-i18next';
 import i18n from './i18n/Web';
@@ -57,6 +58,7 @@ const App = (): React.JSX.Element => {
             <FederationContextProvider>
               <GarageContextProvider>
                 <CssBaseline />
+                <TorWasmGuard />
                 {client !== 'mobile' && <HostAlert />}
                 {isPro ? <ProMain /> : <BasicMain />}
 

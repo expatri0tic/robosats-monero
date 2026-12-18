@@ -10,6 +10,8 @@ services:
     container_name: xmr-stagenet-monerod
     restart: unless-stopped
     command: --stagenet --restricted-rpc --rpc-bind-ip 0.0.0.0 --confirm-external-bind --non-interactive
+    expose:
+      - "38081"
     volumes:
       - monerodata:/home/monero/.bitmonero
 

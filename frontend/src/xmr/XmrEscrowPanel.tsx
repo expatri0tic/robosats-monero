@@ -1,0 +1,115 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Alert, Button, CircularProgress, Paper, Stack, Typography } from '@mui/material';
+import { SignerWorker, XmrEscrowClient, type XmrState } from './frostClient';
+
+type Props = {
+  orderId: number;
+  robotToken: string;
+  authToken: string;
+  network?: number;
+};
+
+/** Monero 2-of-3 escrow panel for an order. Auto-runs pin -> DKG; displays the
+ * stagenet deposit address once both traders and the coordinator agree. */
+const XmrEscrowPanel = ({ orderId, robotToken, authToken, network = 1 }: Props): React.JSX.Element => {
+  const [state, setState] = useState<XmrState | null>(null);
+  const [error, setError] = useState<string>('');
+  const [busy, setBusy] = useState<boolean>(true);
+  const [depositAddress, setDepositAddress] = useState<string>('');
+  const workerRef = useRef<SignerWorker | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+    const run = async (): Promise<void> => {
+      try {
+        const worker = new SignerWorker();
+        workerRef.current = worker;
+        await worker.start();
+        const client = new XmrEscrowClient(orderId, robotToken, authToken, worker);
+        let s = await client.registerPin(network);
+        if (stopped) return;
+        setState(s);
+        const me = String(s.caller_participant_id);
+        let r2Submitted = false;
+        for (;;) {
+          if (stopped) return;
+          if (s.phase === 'AWAITING_PINS' || s.phase === 'INITIALIZING') {
+            s = await client.registerPin(network);
+          } else if (s.phase === 'DKG_R1' && !s.r1[me]) {
+            s = await client.submitDkgR1(s);
+          } else if (s.phase === 'DKG_R2' && !r2Submitted) {
+            try {
+              s = await client.submitDkgR2(s);
+              r2Submitted = true;
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              if (!msg.includes('conflicting R2 blob')) throw e;
+            }
+          } else if (s.phase === 'ESCROW_READY' && !depositAddress) {
+            const fin = await client.finalizeDkg(s);
+            if (!stopped) setDepositAddress(fin.depositAddress);
+          }
+          if (!stopped) setState(s);
+          if (s.phase === 'ESCROW_READY' && depositAddress) break;
+          await sleep(4000);
+          s = await client.getState();
+        }
+        if (!stopped) setBusy(false);
+      } catch (e) {
+        if (!stopped) {
+          setError(e instanceof Error ? e.message : String(e));
+          setBusy(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      stopped = true;
+      workerRef.current?.stop();
+    };
+  }, [orderId, robotToken, authToken, network]);
+
+  return (
+    <Paper sx={{ p: 2, my: 1 }}>
+      <Stack spacing={1}>
+        <Typography variant='subtitle1'>Monero 2-of-3 FROST escrow</Typography>
+        {error && <Alert severity='error'>{error}</Alert>}
+        {busy && !depositAddress && (
+          <Stack direction='row' spacing={1} alignItems='center'>
+            <CircularProgress size={16} />
+            <Typography variant='body2'>{state?.phase ?? 'starting signer…'}</Typography>
+          </Stack>
+        )}
+        {state && (
+          <Typography variant='body2'>
+            Role: {state.caller_participant_id === 1 ? 'Maker' : 'Taker'} · Phase: {state.phase}
+          </Typography>
+        )}
+        {depositAddress && (
+          <>
+            <Typography variant='body2'>2-of-3 stagenet deposit address</Typography>
+            <Typography variant='monospace' sx={{ wordBreak: 'break-all' }}>
+              {depositAddress}
+            </Typography>
+            <Typography variant='caption'>
+              Fund this address for escrow and bond. Confirmations are checked independently by both traders.
+            </Typography>
+          </>
+        )}
+        {state?.phase === 'ESCROW_READY' && (
+          <Button
+            variant='outlined'
+            disabled
+            title='WASM TX builder inputs wiring is pending; see Phase B notes'
+          >
+            Release (pending input selection wiring)
+          </Button>
+        )}
+      </Stack>
+    </Paper>
+  );
+};
+
+export default XmrEscrowPanel;

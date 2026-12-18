@@ -16,6 +16,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 
 import TradeBox from '../../components/TradeBox';
 import OrderDetails from '../../components/OrderDetails';
+import XmrEscrowPanel from '../../xmr/XmrEscrowPanel';
 
 import { AppContext, type UseAppStoreType } from '../../contexts/AppContext';
 import { FederationContext, type UseFederationStoreType } from '../../contexts/FederationContext';
@@ -133,6 +134,19 @@ const OrderPageContent = (): React.JSX.Element => {
   );
 
   const tradeBoxSpace = currentOrder ? <TradeBox currentOrder={currentOrder} /> : <></>;
+  const activeSlot = garage.getSlot();
+  const activeRobot = activeSlot?.getRobot();
+  const isXmrOrder =
+    typeof currentOrder?.payment_method === 'string' &&
+    /(xmr|monero)/i.test(currentOrder.payment_method);
+  const xmrPanel =
+    isXmrOrder && activeSlot?.token && activeRobot?.tokenSHA256 ? (
+      <XmrEscrowPanel
+        orderId={currentOrder.id}
+        robotToken={activeSlot.token}
+        authToken={activeRobot.tokenSHA256}
+      />
+    ) : null;
 
   const steps = currentOrder?.is_taker
     ? [t('Take'), t('Setup'), t('Trade'), t('Finish')]
@@ -154,6 +168,7 @@ const OrderPageContent = (): React.JSX.Element => {
         }}
         onClickGenerateRobot={() => garage.generateRobot(federation)}
       />
+      {xmrPanel}
       {!currentOrder?.maker && !currentOrder?.bad_request && <CircularProgress />}
 
       {currentOrder?.bad_request && currentOrder.status !== 5 ? (
