@@ -1,5 +1,5 @@
 FROM python:3.13.14-slim-bookworm
-ARG DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive
 ARG DEVELOPMENT=False
 
 RUN mkdir -p /usr/src/robosats
@@ -18,6 +18,7 @@ RUN apt-get update -qq && \
 # Node.js is required by the 2-of-3 FROST signer bridge (api/xmr_escrow/views.py)
 RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
     apt-get install -qq -y --no-install-recommends nodejs && \
+    node --version && \
     rm -rf /var/lib/apt/lists/*
 
 RUN python -m pip install --upgrade pip

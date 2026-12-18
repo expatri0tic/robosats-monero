@@ -1,5 +1,5 @@
 // Coordinator side of the RoboSats-Monero 2-of-3 FROST escrow.
-// Speaks the real monero_2of3.wasm ABI v6 via signer_abi.mjs (createSignerAbi).
+// Speaks the real monero_2of3.wasm ABI v7 via signer_abi.mjs (createSignerAbi).
 // Every call is stateless: WASM handles live in process memory, so each call
 // replays the deterministic seed(s) to rebuild the same handle.
 import fs from "node:fs";
@@ -80,6 +80,16 @@ export async function runOp(req, abi) {
         keysHex: fin.keysHex,
         depositAddress: addr.address
       };
+    }
+    case "VERIFY_SIGNED_TX": {
+      if (!abi.hasVerifySignedTx || !abi.hasVerifySignedTx()) {
+        return { supported: false };
+      }
+      const v = call("VERIFY_SIGNED_TX", {
+        proposalHex: req.proposalHex,
+        signedTxHex: req.signedTxHex
+      });
+      return { supported: true, txidHex: v.txidHex };
     }
     case "VERIFY_PROPOSAL": {
       if (typeof req.txLockDigestHex !== "string" || req.txLockDigestHex.length !== 64) {

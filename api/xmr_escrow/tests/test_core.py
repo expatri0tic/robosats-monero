@@ -172,7 +172,7 @@ class R2Tests(unittest.TestCase):
 
 class R1AndTxValidationTests(unittest.TestCase):
     def test_validate_r1_package(self):
-        pin = "aa" * 32
+        pin = "5866666666666666666666666666666666666666666666666666666666666666"
         head = (3).to_bytes(2, "little") + (2).to_bytes(2, "little") + (1).to_bytes(2, "little")
         body = bytes(128) + bytes.fromhex(pin) + bytes(64)
         pkt = (head + body).hex()
@@ -180,7 +180,9 @@ class R1AndTxValidationTests(unittest.TestCase):
         with self.assertRaises(core.StateError):
             core.validate_r1_package("2", pkt, pin)
         with self.assertRaises(core.StateError):
-            core.validate_r1_package("1", pkt, "bb" * 32)
+            core.validate_r1_package(
+                "1", pkt, "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+            )
         with self.assertRaises(core.StateError):
             core.validate_r1_package("1", pkt[:-2], pin)
 
@@ -206,6 +208,35 @@ class R1AndTxValidationTests(unittest.TestCase):
         bad_rct_prop = (bytes([5]) + bytes(32) + bytes([1, 0])).hex()
         with self.assertRaises(core.StateError):
             core.validate_final_tx_against_proposal(tx, bad_rct_prop)
+
+
+class CurvePointValidationTests(unittest.TestCase):
+    def test_ed25519_rejects_small_order_and_off_curve(self):
+        # Identity point (01 00..00) must be rejected
+        with self.assertRaises(core.StateError):
+            core.validate_ed25519_pubkey_hex("01" + "00" * 31)
+        # Non-canonical y >= p (ff..ff)
+        with self.assertRaises(core.StateError):
+            core.validate_ed25519_pubkey_hex("ff" * 32)
+        # Known valid Ed25519 basepoint B compressed: 58666666...
+        basepoint = "5866666666666666666666666666666666666666666666666666666666666666"
+        self.assertEqual(core.validate_ed25519_pubkey_hex(basepoint), basepoint)
+        # 2 * B is also a valid prime-order point
+        two_b = "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+        self.assertEqual(core.validate_ed25519_pubkey_hex(two_b), two_b)
+
+    def test_secp_xonly_validation(self):
+        # Generator G x-coordinate on secp256k1
+        gx = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        self.assertEqual(core.validate_secp_xonly_hex(gx), gx)
+        # Zero and >= p rejected
+        with self.assertRaises(core.StateError):
+            core.validate_secp_xonly_hex("00" * 32)
+        with self.assertRaises(core.StateError):
+            core.validate_secp_xonly_hex("ff" * 32)
+        # x = 5 -> x^3 + 7 = 132, which is a non-residue mod secp256k1 p
+        with self.assertRaises(core.StateError):
+            core.validate_secp_xonly_hex("00" * 31 + "05")
 
 
 if __name__ == "__main__":

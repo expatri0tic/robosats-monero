@@ -1,4 +1,4 @@
-// End-to-end R2 privacy check: peer edges sealed with NIP-44 v2 + ABI v6
+// End-to-end R2 privacy check: peer edges sealed with NIP-44 v2 + ABI v7
 // SECP_ECDH, coordinator only gets plaintext 1->3 / 2->3; each trader finalizes
 // from only its two inbound packets (coord plaintext + decrypted peer edge).
 import fs from "node:fs";

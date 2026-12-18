@@ -64,8 +64,8 @@ const XmrEscrowPanel = ({ orderId, robotToken, authToken, network = 1 }: Props):
             if (!stopped) setDepositAddress(localDepositAddr);
           }
           if (!stopped) setState(s);
-          if (localDepositAddr) break;
-          await sleep(4000);
+          if (localDepositAddr && s.phase === 'COMPLETED') break;
+          await sleep(localDepositAddr ? 6000 : 4000);
           s = await client.getState();
         }
         if (!stopped) setBusy(false);
@@ -108,6 +108,11 @@ const XmrEscrowPanel = ({ orderId, robotToken, authToken, network = 1 }: Props):
             <Typography variant='caption'>
               Fund this address for escrow and bond. Confirmations are checked independently by both traders.
             </Typography>
+            {state?.final_txid_hex && (
+              <Typography variant='caption' sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                Settlement TXID: {state.final_txid_hex}
+              </Typography>
+            )}
           </>
         )}
         {state?.phase === 'ESCROW_READY' && (

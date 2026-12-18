@@ -252,6 +252,20 @@ fn abi_v5_build_and_sign_stagenet_style_tx() {
     _ => panic!("expected a V2 transaction"),
   }
 
+  // ABI v7: signed tx must bind to the proposal prefix (key_offsets, outputs, extra).
+  let verified = abi::verify_signed_tx(&built.txblob, &txbytes).expect("signed tx verifies");
+  assert_eq!(verified[..], txid[..], "verify_signed_tx returns the network txid");
+  let mut tampered = tx.clone();
+  if let Transaction::V2 { prefix, .. } = &mut tampered {
+    prefix.outputs[0].key = prefix.outputs[1].key;
+  }
+  let tampered_bytes = tampered.serialize();
+  assert_eq!(
+    abi::verify_signed_tx(&built.txblob, &tampered_bytes).unwrap_err(),
+    abi::E_CRYPTO,
+    "a swapped output destination must be rejected"
+  );
+
   // Dispute coalition [SELLER, ARBITER] over the same tx yields the same txid.
   let signed_b = sign_tx(
     &[(&d.keys[1], 2), (&d.keys[2], 3)],

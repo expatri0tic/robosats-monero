@@ -164,6 +164,70 @@ def unwrap_state(envelope: Any, order_id: int, key: bytes) -> Dict[str, Any]:
     return data
 
 
+# --- Strict Ed25519 & BIP-340 secp256k1 curve/subgroup validation ---
+_ED25519_P = (1 << 255) - 19
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+
+# All 8 canonical low-order torsion points on Ed25519 (order 1, 2, 4, 8):
+_ED25519_SMALL_ORDER_HEX = frozenset(
+    {
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    }
+)
+
+
+def validate_ed25519_pubkey_hex(value: Any, field_name: str = "pin_hex") -> str:
+    """Validate canonical 32-byte Ed25519 point encoding and reject small-order points."""
+    norm = clean_hex(value, 32, field_name)
+    if norm in _ED25519_SMALL_ORDER_HEX:
+        raise StateError(f"{field_name} is a small-order Ed25519 torsion point")
+    raw = bytes.fromhex(norm)
+    y_int = int.from_bytes(raw, "little")
+    x_sign = (y_int >> 255) & 1
+    y = y_int & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        raise StateError(f"{field_name} has non-canonical Ed25519 y coordinate")
+    y2 = (y * y) % _ED25519_P
+    u = (y2 - 1) % _ED25519_P
+    v = (_ED25519_D * y2 + 1) % _ED25519_P
+    if v == 0:
+        raise StateError(f"{field_name} is not a valid Ed25519 curve point")
+    # Candidate root x = u * v^3 * (u * v^7)^((p - 5) // 8) mod p
+    v3 = (v * v * v) % _ED25519_P
+    v7 = (v3 * v3 * v) % _ED25519_P
+    x = (u * v3 * pow((u * v7) % _ED25519_P, (_ED25519_P - 5) // 8, _ED25519_P)) % _ED25519_P
+    vx2 = (v * x * x) % _ED25519_P
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % _ED25519_P:
+        x = (x * pow(2, (_ED25519_P - 1) // 4, _ED25519_P)) % _ED25519_P
+    else:
+        raise StateError(f"{field_name} is not on the Ed25519 curve")
+    if x == 0 and x_sign == 1:
+        raise StateError(f"{field_name} has invalid negative zero Ed25519 x sign")
+    return norm
+
+
+def validate_secp_xonly_hex(value: Any, field_name: str = "secp_pub_hex") -> str:
+    """Validate canonical 32-byte BIP-340 secp256k1 x-only public key (lift_x succeeds)."""
+    norm = clean_hex(value, 32, field_name)
+    x = int.from_bytes(bytes.fromhex(norm), "big")
+    if x <= 0 or x >= _SECP256K1_P:
+        raise StateError(f"{field_name} x coordinate out of secp256k1 field range")
+    rhs = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
+    if rhs == 0 or pow(rhs, (_SECP256K1_P - 1) // 2, _SECP256K1_P) != 1:
+        raise StateError(f"{field_name} is not a valid secp256k1 x-only public key")
+    return norm
+
+
 def default_state(network: int = 1) -> Dict[str, Any]:
     if network not in VALID_NETWORKS:
         raise StateError("network must be 0, 1 or 2")
@@ -204,7 +268,7 @@ def validate_r1_package(sender: str, packet_hex: Any, expected_pin_hex: str) -> 
     if sender not in ("1", "2"):
         raise StateError("only Maker(1) or Taker(2) submit R1 packages")
     blob = clean_hex(packet_hex, R1_PACKET_BYTES, "r1_package_hex")
-    pin = clean_hex(expected_pin_hex, 32, "expected_pin_hex")
+    pin = validate_ed25519_pubkey_hex(expected_pin_hex, "expected_pin_hex")
     raw = bytes.fromhex(blob)
     n_val = int.from_bytes(raw[0:2], "little")
     t_val = int.from_bytes(raw[2:4], "little")

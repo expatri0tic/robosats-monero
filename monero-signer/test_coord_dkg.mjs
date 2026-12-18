@@ -108,5 +108,22 @@ console.log("txid:", done1.txidHex);
 console.log("txid agree:", done1.txidHex === done3.txidHex);
 console.log("final tx agree:", done1.txHex === done3.finalTxHex);
 if (done1.txidHex !== done3.txidHex || done1.txHex !== done3.finalTxHex) process.exit(1);
+const verified = await runOp({
+  op: "VERIFY_SIGNED_TX", proposalHex: built.txHex, signedTxHex: done3.finalTxHex
+}, abi);
+console.log("VERIFY_SIGNED_TX supported:", verified.supported === true);
+console.log("VERIFY_SIGNED_TX txid agree:", verified.txidHex === done1.txidHex);
+if (!verified.supported || verified.txidHex !== done1.txidHex) process.exit(1);
+let txTamperedRejected = false;
+try {
+  await runOp({
+    op: "VERIFY_SIGNED_TX", proposalHex: built.txHex,
+    signedTxHex: "03" + done3.finalTxHex.slice(2)
+  }, abi);
+} catch (e) {
+  txTamperedRejected = true;
+}
+console.log("VERIFY_SIGNED_TX rejects tampered tx:", txTamperedRejected);
+if (!txTamperedRejected) process.exit(1);
 console.log("blind addr in tx:", !!(done1.txHex.includes(fin1.keysHex.slice(0, 0)) ));
 

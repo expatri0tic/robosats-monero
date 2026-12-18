@@ -55,7 +55,7 @@ use crate::{
   verify_pok, verify_share, IdSig, IdentityKey, Pok,
 };
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 pub const E_ARGS: i32 = -1;
 pub const E_FORMAT: i32 = -2;
@@ -1252,6 +1252,60 @@ pub fn tx_complete(handle: u32, shares: &[u8]) -> Result<Vec<u8>, i32> {
   Ok(out)
 }
 
+/// Verify a signed Monero v2 transaction against a serialized `SignableTransaction`.
+/// Extracts the input key images from the signed tx, rebuilds the unsigned tx with
+/// those key images, and requires the signed prefix (inputs/key_offsets, outputs
+/// including view tags, extra) to match the proposal byte-for-byte.
+pub fn verify_signed_tx(proposal_blob: &[u8], signed_blob: &[u8]) -> Result<[u8; 32], i32> {
+  use monero_wallet::transaction::{Input, Transaction};
+  let mut prop_cur = proposal_blob;
+  let signable = SignableTransaction::read(&mut prop_cur).map_err(|_| E_FORMAT)?;
+  if !prop_cur.is_empty() {
+    return Err(E_FORMAT);
+  }
+  let mut tx_cur = signed_blob;
+  let tx: Transaction = Transaction::read(&mut tx_cur).map_err(|_| E_FORMAT)?;
+  if !tx_cur.is_empty() || tx.version() != 2 {
+    return Err(E_FORMAT);
+  }
+  let prefix = tx.prefix();
+  let mut key_images = Vec::with_capacity(prefix.inputs.len());
+  for input in &prefix.inputs {
+    match input {
+      Input::ToKey { amount, key_image, .. } => {
+        if amount.is_some() {
+          return Err(E_CRYPTO);
+        }
+        key_images.push(*key_image);
+      }
+      _ => return Err(E_CRYPTO),
+    }
+  }
+  let expected: Transaction = signable.unsigned_transaction(key_images).ok_or(E_CRYPTO)?;
+  let expected_prefix = expected.prefix();
+  if expected.version() != 2
+    || prefix.additional_timelock != expected_prefix.additional_timelock
+    || prefix.inputs != expected_prefix.inputs
+    || prefix.outputs != expected_prefix.outputs
+    || prefix.extra != expected_prefix.extra
+  {
+    return Err(E_CRYPTO);
+  }
+  match (&tx, &expected) {
+    (
+      Transaction::V2 { proofs: Some(got), .. },
+      Transaction::V2 { proofs: Some(want), .. },
+    ) => {
+      if got.base.fee != want.base.fee {
+        return Err(E_CRYPTO);
+      }
+    }
+    _ => return Err(E_CRYPTO),
+  }
+  let (pruned, _prunable) = tx.pruned_with_prunable();
+  pruned.hash_with_prunable_hash([0u8; 32]).ok_or(E_CRYPTO)
+}
+
 // ---------------------------------------------------------------------------
 // C-ABI plumbing
 // ---------------------------------------------------------------------------
@@ -1550,6 +1604,26 @@ pub extern "C" fn xmr_tx_preprocess(
       slice(seed_ptr, seed_len),
       slice(expected_ptr, expected_len),
     ),
+    out_ptr,
+    out_len,
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn xmr_verify_signed_tx(
+  proposal_ptr: u32,
+  proposal_len: u32,
+  signed_ptr: u32,
+  signed_len: u32,
+  out_ptr: u32,
+  out_len: u32,
+) -> i32 {
+  emit(
+    verify_signed_tx(
+      slice(proposal_ptr, proposal_len),
+      slice(signed_ptr, signed_len),
+    )
+    .map(|txid| txid.to_vec()),
     out_ptr,
     out_len,
   )

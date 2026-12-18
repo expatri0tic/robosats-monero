@@ -58,6 +58,9 @@ export async function sha256Hex(text: string): Promise<string> {
 }
 
 async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("WEBCRYPTO_SUBTLE_UNAVAILABLE: open RoboSats over .onion or HTTPS secure context");
+  }
   const key = await crypto.subtle.importKey(
     "raw",
     enc.encode(secret),

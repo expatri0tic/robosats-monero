@@ -11,6 +11,7 @@ Thin wrappers around api/xmr_escrow/core.py. Rules enforced here:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import subprocess
@@ -73,6 +74,12 @@ def _save_state(order: Order, state: Dict[str, Any]) -> None:
     order.save(update_fields=["xmr_frost_state"])
 
 
+def _sanitized_node_env() -> Dict[str, str]:
+    """Pass only non-secret environment variables to the Node signer child."""
+    allow = ("PATH", "HOME", "LANG", "LC_ALL", "NODE_ENV", "TZ")
+    return {k: os.environ[k] for k in allow if k in os.environ}
+
+
 def _call_node(req: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
     if not WASM_PATH.is_file():
         raise BridgeError(f"WASM binary not found at {WASM_PATH}")
@@ -88,6 +95,7 @@ def _call_node(req: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_node_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeError(f"signer subprocess failed to run: {exc}") from exc
@@ -141,6 +149,24 @@ def _coord_verify_proposal(order_id: int, state: Dict[str, Any], tx_hex: str, di
     )
 
 
+def _coord_verify_signed_tx(proposal_hex: str, final_tx_hex: str, expected_txid: str) -> None:
+    """Bind the signed tx prefix to the stored SignableTransaction when ABI v7 is present."""
+    res = _call_node(
+        {
+            "op": "VERIFY_SIGNED_TX",
+            "proposalHex": proposal_hex,
+            "signedTxHex": final_tx_hex,
+        }
+    )
+    if res.get("supported") is False:
+        return
+    got_txid = str(res.get("txidHex") or "").strip().lower()
+    if not got_txid:
+        raise BridgeError("VERIFY_SIGNED_TX returned no txidHex")
+    if got_txid != expected_txid.strip().lower():
+        raise BridgeError("txid_hex does not match computed hash of final_tx_hex")
+
+
 def _check_order_escrow_ready(order: Order, state: Dict[str, Any]) -> Optional[Response]:
     if not order.maker_id or not order.taker_id:
         return Response({"error": "Order requires both Maker and Taker"}, status=status.HTTP_409_CONFLICT)
@@ -184,8 +210,12 @@ def _is_coordinator(request: Any) -> bool:
     if user is not None and getattr(user, "is_authenticated", False) and getattr(user, "is_staff", False):
         return True
     secret = os.environ.get("COORDINATOR_DISPUTE_TOKEN", "").strip()
+    if len(secret) < 16:
+        return False
     supplied = request.META.get("HTTP_X_COORDINATOR_TOKEN", "").strip()
-    return bool(secret) and core.hmac.compare_digest(secret, supplied)
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8"))
 
 
 def _snapshot(order_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[Response]]:
@@ -235,8 +265,8 @@ class XmrEscrowRegisterPinView(_ParticipantView):
             if err:
                 return err
             try:
-                pin_hex = core.clean_hex(request.data.get("pin_hex"), 32, "pin_hex")
-                secp_pub_hex = core.clean_hex(request.data.get("secp_pub_hex"), 32, "secp_pub_hex")
+                pin_hex = core.validate_ed25519_pubkey_hex(request.data.get("pin_hex"), "pin_hex")
+                secp_pub_hex = core.validate_secp_xonly_hex(request.data.get("secp_pub_hex"), "secp_pub_hex")
                 req_net = int(request.data.get("network", 1))
                 state = _load_state(order)
             except (core.CryptoError, core.ConfigError) as exc:
@@ -563,14 +593,15 @@ class XmrRelaySignatureRoundView(_ParticipantView):
                 return order_err
             if state.get("phase") not in ("CLSAG_SIGNING", "DISPUTE"):
                 return Response({"error": f"signing not active in phase {state.get('phase')}"}, status=409)
+            quorum = [str(q) for q in state.get("signer_quorum", [1, 2])]
+            if caller_pid not in quorum:
+                return Response({"error": "caller not in active quorum"}, status=403)
             try:
                 attempt = core.clean_hex(request.data.get("attempt_hex"), 8, "attempt_hex")
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=400)
             if attempt != state.get("active_attempt_hex"):
                 return Response({"error": "stale or mismatched attempt_hex"}, status=409)
-            if int(caller_pid) not in state.get("signer_quorum", []):
-                return Response({"error": "caller not in active quorum"}, status=403)
             raw_prep = request.data.get("preprocess_hex")
             raw_share = request.data.get("share_hex")
             if not raw_prep and not raw_share:
@@ -594,8 +625,8 @@ class XmrRelaySignatureRoundView(_ParticipantView):
                 ):
                     state["locked_tx_digest_hex"] = state["pending_tx_digest_hex"]
             if raw_share:
-                if len(state["tx_preprocess"]) < 2:
-                    return Response({"error": "both preprocess blobs required first"}, status=409)
+                if not all(q in state["tx_preprocess"] for q in quorum):
+                    return Response({"error": "all quorum preprocess blobs required first"}, status=409)
                 try:
                     share = core.clean_hex(
                         raw_share, field_name="share_hex", max_bytes=core.MAX_FRAME_HEX_BYTES
@@ -618,9 +649,13 @@ def _monerod(method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str,
     url = f"{MONEROD_RPC_URL}/{method}"
     data = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with opener.open(req, timeout=15) as resp:
+            raw_body = resp.read(4 * 1024 * 1024 + 1)
+            if len(raw_body) > 4 * 1024 * 1024:
+                raise BridgeError("monerod RPC response exceeded 4 MiB limit")
+            return json.loads(raw_body.decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise BridgeError(f"monerod RPC error: {exc}") from exc
 
@@ -685,11 +720,13 @@ class XmrCompleteReleaseView(_ParticipantView):
                 )
             try:
                 core.validate_final_tx_against_proposal(final_tx, state.get("tx_proposal_hex", ""))
+                proposal_for_verify = state.get("tx_proposal_hex", "")
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=400)
             broadcast = bool(request.data.get("broadcast", False))
             rev = int(state.get("revision", 0))
         try:
+            _coord_verify_signed_tx(proposal_for_verify, final_tx, txid)
             _verify_tx(txid, final_tx, broadcast)
         except BridgeError as exc:
             return Response({"error": str(exc)}, status=502)
@@ -839,6 +876,7 @@ class XmrDisputeResolveView(APIView):
             return Response({"error": str(exc)}, status=code)
         broadcast = bool(request.data.get("broadcast", False))
         try:
+            _coord_verify_signed_tx(tx_hex, done["finalTxHex"], done["txidHex"])
             _verify_tx(done["txidHex"].lower(), done["finalTxHex"].lower(), broadcast)
         except BridgeError as exc:
             return Response({"error": str(exc)}, status=502)

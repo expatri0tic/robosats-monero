@@ -18,6 +18,7 @@ export const SIGNER_OPS = new Set([
   "TX_PREPROCESS",
   "TX_SHARE",
   "TX_COMPLETE",
+  "VERIFY_SIGNED_TX",
   "SECP_XONLY_PUB",
   "BIP340_SIGN",
   "BIP340_VERIFY",
@@ -275,6 +276,17 @@ export function createSignerAbi(e) {
       );
       return { txidHex: toHex(out.subarray(0, 32)), txHex: toHex(out.subarray(32)) };
     }
+    if (op === "VERIFY_SIGNED_TX") {
+      if (typeof e.xmr_verify_signed_tx !== "function") {
+        throw new Error("WASM_EXPORT_MISSING:xmr_verify_signed_tx");
+      }
+      const proposal = hexToBytes(payload.proposalHex);
+      const signed = hexToBytes(payload.signedTxHex);
+      const out = abiCall([proposal, signed], 64, (ex, p, o, cap) =>
+        ex.xmr_verify_signed_tx(p[0], proposal.length, p[1], signed.length, o, cap)
+      );
+      return { txidHex: toHex(out.subarray(0, 32)) };
+    }
     if (op === "SECP_XONLY_PUB") {
       const sk = hexToBytes(payload.skHex);
       const out = abiCall([sk], 64, (ex, p, o, cap) => ex.xmr_secp_xonly_pub(p[0], sk.length, o, cap));
@@ -328,6 +340,7 @@ export function createSignerAbi(e) {
     ops: SIGNER_OPS,
     call,
     abiCall,
-    frameAll
+    frameAll,
+    hasVerifySignedTx: () => typeof e.xmr_verify_signed_tx === "function"
   };
 }
