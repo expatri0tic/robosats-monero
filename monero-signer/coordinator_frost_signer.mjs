@@ -81,6 +81,18 @@ export async function runOp(req, abi) {
         depositAddress: addr.address
       };
     }
+    case "VERIFY_PROPOSAL": {
+      if (typeof req.txLockDigestHex !== "string" || req.txLockDigestHex.length !== 64) {
+        throw new Error("VERIFY_PROPOSAL requires 32-byte txLockDigestHex");
+      }
+      call("TX_PREPROCESS", {
+        keysHex: req.keysHex,
+        txHex: req.txHex,
+        seedHex: "00".repeat(32),
+        txLockDigestHex: req.txLockDigestHex
+      });
+      return { valid: true };
+    }
     case "TX_PREPROCESS": {
       const pre = call("TX_PREPROCESS", {
         keysHex: req.keysHex,

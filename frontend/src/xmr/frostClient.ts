@@ -13,6 +13,7 @@ export type XmrState = {
   r1: Record<string, string>;
   r2_plain_for_caller: Record<string, string>;
   r2_encrypted_for_caller: Record<string, string>;
+  r2_submitted_edges?: string[];
   deposit_address: string;
   group_pub_hex: string;
   locked_tx_digest_hex: string;
@@ -22,6 +23,7 @@ export type XmrState = {
   tx_preprocess: Record<string, string>;
   tx_shares: Record<string, string>;
   final_txid_hex: string;
+  final_tx_hex?: string;
   broadcast_status?: string;
 };
 
@@ -33,7 +35,7 @@ export function wasmSupported(): boolean {
 }
 
 export function wasmBlockedMessage(): string {
-  return "MoneroSouk needs WebAssembly. In Tor Browser: NoScript -> allow WebAssembly for this .onion origin, then reload.";
+  return "RoboSats Monero escrow requires WebAssembly. In Tor Browser: NoScript -> allow WebAssembly for this .onion origin, then reload.";
 }
 
 function toHex(bytes: Uint8Array): string {
@@ -55,13 +57,24 @@ export async function sha256Hex(text: string): Promise<string> {
   return toHex(new Uint8Array(d));
 }
 
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return toHex(new Uint8Array(sig));
+}
+
 /** Deterministic per-order seeds derived from the RoboSats robot token. */
 export async function deriveOrderMaterial(robotToken: string, orderId: number | string) {
-  const base = `${robotToken}|${orderId}`;
-  const idPrivHex = await sha256Hex(`robosats-xmr-frost-v1|id|${base}`);
-  const r1SeedHex = await sha256Hex(`robosats-xmr-frost-v1|r1|${base}`);
-  const r2SeedHex = await sha256Hex(`robosats-xmr-frost-v1|r2|${base}`);
-  const secpSkHex = await sha256Hex(`robosats-xmr-secp-v1|${base}`);
+  const idPrivHex = await hmacSha256Hex(robotToken, `robosats-xmr-frost-v1|id|${orderId}`);
+  const r1SeedHex = await hmacSha256Hex(robotToken, `robosats-xmr-frost-v1|r1|${orderId}`);
+  const r2SeedHex = await hmacSha256Hex(robotToken, `robosats-xmr-frost-v1|r2|${orderId}`);
+  const secpSkHex = await hmacSha256Hex(robotToken, `robosats-xmr-secp-v1|${orderId}`);
   return { idPrivHex, r1SeedHex, r2SeedHex, secpSkHex };
 }
 
@@ -71,9 +84,16 @@ export class SignerWorker {
   private seq = 0;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 
+  private failAll(err: Error): void {
+    for (const [, p] of this.pending) {
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
   async start(): Promise<void> {
     if (!wasmSupported()) throw new Error(wasmBlockedMessage());
-    this.worker = new Worker(WORKER_URL);
+    this.worker = new Worker(WORKER_URL, { type: "module" });
     this.worker.onmessage = (ev: MessageEvent) => {
       const { id, ok, error, ...rest } = ev.data || {};
       const p = this.pending.get(id);
@@ -82,7 +102,15 @@ export class SignerWorker {
       if (ok) p.resolve(rest);
       else p.reject(new Error(error || "WORKER_ERROR"));
     };
-    const bytes = new Uint8Array(await (await fetch(WASM_URL)).arrayBuffer());
+    this.worker.onerror = (ev: ErrorEvent) => {
+      this.failAll(new Error(ev.message || "WORKER_SCRIPT_ERROR"));
+    };
+    this.worker.onmessageerror = () => {
+      this.failAll(new Error("WORKER_MESSAGE_ERROR"));
+    };
+    const wasmRes = await fetch(WASM_URL);
+    if (!wasmRes.ok) throw new Error(`WASM_FETCH_HTTP_${wasmRes.status}`);
+    const bytes = new Uint8Array(await wasmRes.arrayBuffer());
     const status = await this.rpc("INIT_WASM", { bytes });
     if (!status.ready) throw new Error(status.error || "WASM_SELFTEST_FAILED");
   }
@@ -101,6 +129,7 @@ export class SignerWorker {
   }
 
   stop(): void {
+    this.failAll(new Error("WORKER_STOPPED"));
     this.worker?.terminate();
     this.worker = null;
   }
@@ -231,14 +260,25 @@ export class XmrEscrowClient {
     const peer = me === "1" ? "2" : "1";
     const sealedHex = state.r2_encrypted_for_caller[`${peer}->${me}`];
     if (!sealedHex) throw new Error("PEER_R2_MISSING");
+    const peerSecp = state.peer_secp[peer];
+    if (!peerSecp) throw new Error("PEER_SECP_MISSING");
     const nip44 = await loadNip44();
     const ck = await nip44.conversationKeyFromSigner({
       skHex: id.secpSkHex,
-      peerPubHex: state.peer_secp[peer],
+      peerPubHex: peerSecp,
       signer: (op: string, payload: any) => this.worker.call(op, payload),
     });
     const sealed = dec.decode(fromHex(sealedHex));
     const peerPacket = await nip44.decrypt(sealed, ck);
+    if (typeof peerPacket !== "string" || !/^[0-9a-f]{200}$/i.test(peerPacket)) {
+      throw new Error("PEER_R2_INVALID_PACKET");
+    }
+    const peerRaw = fromHex(peerPacket);
+    const pktFrom = peerRaw[0] | (peerRaw[1] << 8);
+    const pktTo = peerRaw[2] | (peerRaw[3] << 8);
+    if (String(pktFrom) !== peer || String(pktTo) !== me) {
+      throw new Error("PEER_R2_HEADER_MISMATCH");
+    }
     const fromCoord = state.r2_plain_for_caller[`3->${me}`];
     if (!fromCoord) throw new Error("COORD_R2_MISSING");
     const r1 = await this.worker.call("DKG_R1", {
@@ -249,13 +289,6 @@ export class XmrEscrowClient {
       idPrivHex: id.idPrivHex,
     });
     const r1Hex = [1, 2, 3].map((i) => state.r1[String(i)]).join("");
-    const r2Handle = await this.worker.call("DKG_R2", {
-      handle: r1.handle,
-      seedHex: id.r2SeedHex,
-      r1Hex,
-      pinsHex: state.pins.join(""),
-    });
-    void r2Handle;
     const fin = await this.worker.call("DKG_FINALIZE", {
       handle: r1.handle,
       r1Hex,

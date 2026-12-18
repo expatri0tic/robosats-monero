@@ -170,5 +170,43 @@ class R2Tests(unittest.TestCase):
                 self.assertNotIn("cd" * 64, blob)
 
 
+class R1AndTxValidationTests(unittest.TestCase):
+    def test_validate_r1_package(self):
+        pin = "aa" * 32
+        head = (3).to_bytes(2, "little") + (2).to_bytes(2, "little") + (1).to_bytes(2, "little")
+        body = bytes(128) + bytes.fromhex(pin) + bytes(64)
+        pkt = (head + body).hex()
+        self.assertEqual(core.validate_r1_package("1", pkt, pin), pkt)
+        with self.assertRaises(core.StateError):
+            core.validate_r1_package("2", pkt, pin)
+        with self.assertRaises(core.StateError):
+            core.validate_r1_package("1", pkt, "bb" * 32)
+        with self.assertRaises(core.StateError):
+            core.validate_r1_package("1", pkt[:-2], pin)
+
+    def test_clean_hex_max_bytes(self):
+        self.assertEqual(core.clean_hex("abcd", max_bytes=2), "abcd")
+        with self.assertRaises(core.StateError):
+            core.clean_hex("abcdef", max_bytes=2)
+
+    def test_validate_final_tx_against_proposal(self):
+        # Minimal SignableTransaction header: rct=6 | ovk(32B) | n_in=1 | pad
+        proposal = (bytes([6]) + bytes(32) + bytes([1, 0])).hex()
+        # Minimal Monero v2 tx prefix: ver=2, unlock=0, vin=1 (0x02, amt=0, ring=2, ofs=[1,2], ki=32B),
+        # vout=2 (amt=0, tag=0x03, 33B each), extra_len=2 (0x00,0x00), rct=6, fee=20000 (0xa09c01), tail
+        tx = (
+            bytes([2, 0, 1, 0x02, 0, 2, 1, 2])
+            + (b"\x11" * 32)
+            + bytes([2])
+            + (bytes([0, 0x03]) + b"\x22" * 33)
+            + (bytes([0, 0x03]) + b"\x33" * 33)
+            + bytes([2, 0, 0, 6, 0xA0, 0x9C, 0x01, 0x00])
+        ).hex()
+        core.validate_final_tx_against_proposal(tx, proposal)
+        bad_rct_prop = (bytes([5]) + bytes(32) + bytes([1, 0])).hex()
+        with self.assertRaises(core.StateError):
+            core.validate_final_tx_against_proposal(tx, bad_rct_prop)
+
+
 if __name__ == "__main__":
     unittest.main()

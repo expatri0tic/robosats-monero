@@ -24,7 +24,7 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.urls import path
 from rest_framework import status
-from rest_framework.authentication import TokenAuthentication
+from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -40,6 +40,7 @@ NODE_BIN = str(getattr(settings, "XMR_NODE_BIN", os.environ.get("XMR_NODE_BIN", 
 MONEROD_RPC_URL = str(
     getattr(settings, "XMR_MONEROD_RPC_URL", os.environ.get("XMR_MONEROD_RPC_URL", "http://127.0.0.1:38081"))
 ).rstrip("/")
+PRE_BOND_OR_DEAD_STATUSES = frozenset({0, 1, 2, 3, 4, 5})
 
 
 class BridgeError(RuntimeError):
@@ -128,19 +129,53 @@ def _coord_finalize(order_id: int, state: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+def _coord_verify_proposal(order_id: int, state: Dict[str, Any], tx_hex: str, digest_hex: str) -> None:
+    fin = _coord_finalize(order_id, state)
+    _call_node(
+        {
+            "op": "VERIFY_PROPOSAL",
+            "keysHex": fin["keysHex"],
+            "txHex": tx_hex,
+            "txLockDigestHex": digest_hex,
+        }
+    )
+
+
+def _check_order_escrow_ready(order: Order, state: Dict[str, Any]) -> Optional[Response]:
+    if not order.maker_id or not order.taker_id:
+        return Response({"error": "Order requires both Maker and Taker"}, status=status.HTTP_409_CONFLICT)
+    if order.maker_id == order.taker_id:
+        return Response({"error": "Maker and Taker must be distinct users"}, status=status.HTTP_409_CONFLICT)
+    # Block DKG setup before both bonds are locked (e.g. WFB, PUB, PAU, TAK, UCA, EXP).
+    # If DKG already produced a deposit_address, still allow refund/dispute signing.
+    if not state.get("deposit_address") and int(getattr(order, "status", 0)) in PRE_BOND_OR_DEAD_STATUSES:
+        return Response(
+            {"error": "Order bonds must be locked before starting XMR escrow ceremony"},
+            status=status.HTTP_409_CONFLICT,
+        )
+    return None
+
+
 def _participant_pid(request: Any, order: Order) -> Tuple[Optional[str], Optional[Response]]:
     user = getattr(request, "user", None)
     if user is None or not getattr(user, "is_authenticated", False):
         return None, Response({"error": "Authentication required"}, status=status.HTTP_401_UNAUTHORIZED)
+    user_pk = getattr(user, "pk", None)
+    if user_pk is not None:
+        if order.maker_id is not None and order.maker_id == order.taker_id:
+            return None, Response({"error": "Maker and Taker must differ"}, status=status.HTTP_409_CONFLICT)
+        if order.maker_id is not None and user_pk == order.maker_id:
+            return "1", None
+        if order.taker_id is not None and user_pk == order.taker_id:
+            return "2", None
     caller_hash = getattr(getattr(user, "robot", None), "hash_id", None)
-    if not caller_hash:
-        return None, Response({"error": "No robot identity for user"}, status=status.HTTP_403_FORBIDDEN)
-    maker_hash = getattr(getattr(order.maker, "robot", None), "hash_id", None) if order.maker_id else None
-    taker_hash = getattr(getattr(order.taker, "robot", None), "hash_id", None) if order.taker_id else None
-    if maker_hash and str(caller_hash) == str(maker_hash):
-        return "1", None
-    if taker_hash and str(caller_hash) == str(taker_hash):
-        return "2", None
+    if caller_hash:
+        maker_hash = getattr(getattr(order.maker, "robot", None), "hash_id", None) if order.maker_id else None
+        taker_hash = getattr(getattr(order.taker, "robot", None), "hash_id", None) if order.taker_id else None
+        if maker_hash and str(caller_hash) == str(maker_hash):
+            return "1", None
+        if taker_hash and str(caller_hash) == str(taker_hash):
+            return "2", None
     return None, Response({"error": "Robot is not Maker or Taker for this order"}, status=status.HTTP_403_FORBIDDEN)
 
 
@@ -168,7 +203,7 @@ def _cas_commit(order_id: int, expected_revision: int, mutator) -> Tuple[Optiona
         order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
         try:
             state = _load_state(order)
-        except core.CryptoError as exc:
+        except (core.CryptoError, core.ConfigError) as exc:
             return None, Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         if int(state.get("revision", 0)) != int(expected_revision):
             return None, Response(
@@ -180,7 +215,10 @@ def _cas_commit(order_id: int, expected_revision: int, mutator) -> Tuple[Optiona
         except core.StateError as exc:
             return None, Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
         core.bump(state)
-        _save_state(order, state)
+        try:
+            _save_state(order, state)
+        except core.ConfigError as exc:
+            return None, Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return state, None
 
 
@@ -201,29 +239,41 @@ class XmrEscrowRegisterPinView(_ParticipantView):
                 secp_pub_hex = core.clean_hex(request.data.get("secp_pub_hex"), 32, "secp_pub_hex")
                 req_net = int(request.data.get("network", 1))
                 state = _load_state(order)
-            except (core.StateError, core.CryptoError, ValueError, TypeError) as exc:
-                code = status.HTTP_500_INTERNAL_SERVER_ERROR if isinstance(exc, core.CryptoError) else 400
-                return Response({"error": str(exc)}, status=code)
+            except (core.CryptoError, core.ConfigError) as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            except (core.StateError, ValueError, TypeError) as exc:
+                return Response({"error": str(exc)}, status=400)
+            order_err = _check_order_escrow_ready(order, state)
+            if order_err:
+                return order_err
             if req_net not in core.VALID_NETWORKS:
                 return Response({"error": "network must be 0, 1 or 2"}, status=400)
             if state.get("phase") not in ("AWAITING_PINS", "DKG_R1", "DKG_R2"):
                 return Response({"error": f"cannot register pin in phase {state.get('phase')}"}, status=409)
+            changed = False
             if state.get("peer_pins"):
                 # network fixed once pins exist
                 req_net = int(state.get("network", req_net))
             else:
                 state["network"] = req_net
+                changed = True
             existing = state["peer_pins"].get(caller_pid)
             if existing and existing != pin_hex:
                 return Response({"error": "pin already locked for participant"}, status=409)
             other = "2" if caller_pid == "1" else "1"
             if state["peer_pins"].get(other) == pin_hex:
                 return Response({"error": "maker and taker pins must differ"}, status=400)
-            state["peer_pins"][caller_pid] = pin_hex
+            if existing != pin_hex:
+                state["peer_pins"][caller_pid] = pin_hex
+                changed = True
             existing_secp = state.get("peer_secp", {}).get(caller_pid)
             if existing_secp and existing_secp != secp_pub_hex:
                 return Response({"error": "secp key already locked for participant"}, status=409)
-            state.setdefault("peer_secp", {})[caller_pid] = secp_pub_hex
+            if state.get("peer_secp", {}).get(other) == secp_pub_hex:
+                return Response({"error": "maker and taker secp keys must differ"}, status=400)
+            if existing_secp != secp_pub_hex:
+                state.setdefault("peer_secp", {})[caller_pid] = secp_pub_hex
+                changed = True
             state["phase"] = state.get("phase") or "AWAITING_PINS"
             need_init = (
                 "1" in state["peer_pins"]
@@ -231,10 +281,12 @@ class XmrEscrowRegisterPinView(_ParticipantView):
                 and not state.get("pins")
                 and state.get("phase") == "AWAITING_PINS"
             )
-            if need_init:
-                state["phase"] = "INITIALIZING"
-            core.bump(state)
-            _save_state(order, state)
+            if changed:
+                core.bump(state)
+                try:
+                    _save_state(order, state)
+                except core.ConfigError as exc:
+                    return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
             rev = state["revision"]
         if need_init:
             try:
@@ -248,16 +300,12 @@ class XmrEscrowRegisterPinView(_ParticipantView):
                         "idPrivHex": seeds["idPrivHex"],
                     }
                 )["r1PackageHex"].lower()
-            except BridgeError as exc:
-                # Reopen so a later retry can initialize
-                def reopen(st):
-                    if st.get("phase") == "INITIALIZING":
-                        st["phase"] = "AWAITING_PINS"
-                _cas_commit(order_id, rev, reopen)
-                return Response({"error": str(exc)}, status=502)
+            except (BridgeError, core.ConfigError) as exc:
+                code = 500 if isinstance(exc, core.ConfigError) else 502
+                return Response({"error": str(exc)}, status=code)
 
             def apply_init(st):
-                if st.get("phase") != "INITIALIZING":
+                if st.get("phase") != "AWAITING_PINS":
                     raise core.StateError(f"unexpected phase {st.get('phase')}")
                 if len(st.get("peer_pins", {})) < 2:
                     raise core.StateError("pins missing")
@@ -284,26 +332,35 @@ class XmrDkgRound1View(_ParticipantView):
             if err:
                 return err
             try:
-                blob = core.clean_hex(request.data.get("r1_package_hex"), field_name="r1_package_hex")
                 state = _load_state(order)
-            except (core.StateError, core.CryptoError) as exc:
-                return Response({"error": str(exc)}, status=400)
+            except (core.CryptoError, core.ConfigError) as exc:
+                return Response({"error": str(exc)}, status=500)
+            order_err = _check_order_escrow_ready(order, state)
+            if order_err:
+                return order_err
             if state.get("phase") not in ("DKG_R1", "DKG_R2"):
                 return Response({"error": f"R1 not accepted in phase {state.get('phase')}"}, status=409)
+            try:
+                expected_pin = state.get("peer_pins", {}).get(caller_pid, "")
+                blob = core.validate_r1_package(caller_pid, request.data.get("r1_package_hex"), expected_pin)
+            except core.StateError as exc:
+                return Response({"error": str(exc)}, status=400)
             existing = state["r1"].get(caller_pid)
             if existing and existing != blob:
                 return Response({"error": "conflicting R1 package"}, status=409)
-            state["r1"][caller_pid] = blob
+            if existing != blob:
+                state["r1"][caller_pid] = blob
+                core.bump(state)
+                try:
+                    _save_state(order, state)
+                except core.ConfigError as exc:
+                    return Response({"error": str(exc)}, status=500)
             need_coord_r2 = (
                 len(state["r1"]) == 3
                 and all(str(i) in state["r1"] for i in (1, 2, 3))
                 and state.get("phase") == "DKG_R1"
                 and "3->1" not in state["r2_plain"]
             )
-            if need_coord_r2:
-                state["phase"] = "INITIALIZING"
-            core.bump(state)
-            _save_state(order, state)
             rev = state["revision"]
         if need_coord_r2:
             try:
@@ -321,16 +378,15 @@ class XmrDkgRound1View(_ParticipantView):
                         "pinsHex": pins_hex,
                     }
                 )["r2Hex"].lower()
-            except BridgeError as exc:
-                _cas_commit(order_id, rev, lambda st: st.update({"phase": "DKG_R1"}))
-                return Response({"error": str(exc)}, status=502)
+            except (BridgeError, core.ConfigError) as exc:
+                code = 500 if isinstance(exc, core.ConfigError) else 502
+                return Response({"error": str(exc)}, status=code)
             packets = [r2[i : i + core.R2_PACKET_HEX] for i in range(0, len(r2), core.R2_PACKET_HEX)]
             if len(packets) != 2:
-                _cas_commit(order_id, rev, lambda st: st.update({"phase": "DKG_R1"}))
                 return Response({"error": "coordinator R2 returned unexpected packet count"}, status=502)
 
             def apply_r2(st):
-                if st.get("phase") != "INITIALIZING":
+                if st.get("phase") != "DKG_R1":
                     raise core.StateError(f"unexpected phase {st.get('phase')}")
                 # packets are emitted in peer-index order j=1 then j=2
                 st["r2_plain"]["3->1"] = packets[0]
@@ -355,33 +411,38 @@ class XmrDkgRound2View(_ParticipantView):
                 return err
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
+            order_err = _check_order_escrow_ready(order, state)
+            if order_err:
+                return order_err
             if state.get("phase") not in ("DKG_R2", "ESCROW_READY"):
                 return Response({"error": f"R2 not accepted in phase {state.get('phase')}"}, status=409)
             try:
-                core.store_r2_edges(state, caller_pid, request.data.get("packages"))
+                written = core.store_r2_edges(state, caller_pid, request.data.get("packages"))
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=409)
+            if written > 0:
+                core.bump(state)
+                try:
+                    _save_state(order, state)
+                except core.ConfigError as exc:
+                    return Response({"error": str(exc)}, status=500)
             complete = (
                 all(k in state["r2_plain"] for k in ("1->3", "2->3", "3->1", "3->2"))
                 and all(k in state["r2_encrypted"] for k in ("1->2", "2->1"))
                 and state.get("phase") == "DKG_R2"
             )
-            if complete:
-                state["phase"] = "INITIALIZING"
-            core.bump(state)
-            _save_state(order, state)
             rev = state["revision"]
         if complete:
             try:
                 fin = _coord_finalize(order_id, state)
-            except (BridgeError, core.StateError) as exc:
-                _cas_commit(order_id, rev, lambda st: st.update({"phase": "DKG_R2"}))
-                return Response({"error": str(exc)}, status=502)
+            except (BridgeError, core.StateError, core.ConfigError) as exc:
+                code = 500 if isinstance(exc, core.ConfigError) else 502
+                return Response({"error": str(exc)}, status=code)
 
             def apply_fin(st):
-                if st.get("phase") != "INITIALIZING":
+                if st.get("phase") != "DKG_R2":
                     raise core.StateError(f"unexpected phase {st.get('phase')}")
                 st["group_pub_hex"] = fin["groupPubHex"].lower()
                 st["deposit_address"] = fin["depositAddress"]
@@ -405,15 +466,26 @@ class XmrProposeReleaseView(_ParticipantView):
                 return err
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
+            order_err = _check_order_escrow_ready(order, state)
+            if order_err:
+                return order_err
             if state.get("phase") not in ("ESCROW_READY", "CLSAG_SIGNING"):
                 return Response({"error": f"cannot propose release in phase {state.get('phase')}"}, status=409)
             try:
                 attempt = core.clean_hex(request.data.get("attempt_hex"), 8, "attempt_hex")
                 digest = core.clean_hex(request.data.get("tx_lock_digest_hex"), 32, "tx_lock_digest_hex")
-                tx_hex = core.clean_hex(request.data.get("tx_proposal_hex"), field_name="tx_proposal_hex")
-                prep = core.clean_hex(request.data.get("preprocess_hex"), field_name="preprocess_hex")
+                tx_hex = core.clean_hex(
+                    request.data.get("tx_proposal_hex"),
+                    field_name="tx_proposal_hex",
+                    max_bytes=core.MAX_TX_HEX_BYTES,
+                )
+                prep = core.clean_hex(
+                    request.data.get("preprocess_hex"),
+                    field_name="preprocess_hex",
+                    max_bytes=core.MAX_FRAME_HEX_BYTES,
+                )
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=400)
             if state.get("locked_tx_digest_hex") and state["locked_tx_digest_hex"] != digest:
@@ -422,30 +494,56 @@ class XmrProposeReleaseView(_ParticipantView):
                     status=409,
                 )
             if state.get("active_attempt_hex") not in ("", attempt):
-                if state.get("phase") == "CLSAG_SIGNING":
+                # Only block replacement when BOTH traders have already committed preprocess
+                # blobs to the active attempt; a unilateral 1-of-2 proposal cannot freeze the order.
+                if state.get("phase") == "CLSAG_SIGNING" and len(state.get("tx_preprocess", {})) >= 2:
                     return Response({"error": "another attempt is active"}, status=409)
             try:
                 core.check_attempt_immutability(state, attempt, tx_hex)
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=409)
-            if state.get("active_attempt_hex") != attempt:
-                state["active_attempt_hex"] = attempt
-                state["tx_proposal_hex"] = tx_hex
-                state["tx_sha256_hex"] = core.sha256_hex(bytes.fromhex(tx_hex))
-                state["signer_quorum"] = [1, 2]
-                state["tx_preprocess"] = {caller_pid: prep}
-                state["tx_shares"] = {}
+            rev = int(state.get("revision", 0))
+            need_verify = state.get("active_attempt_hex") != attempt
+
+        if need_verify:
+            try:
+                _coord_verify_proposal(order_id, state, tx_hex, digest)
+            except BridgeError as exc:
+                return Response({"error": f"invalid tx_proposal_hex or tx_lock_digest_hex: {exc}"}, status=400)
+            except core.ConfigError as exc:
+                return Response({"error": str(exc)}, status=500)
+
+        def apply_propose(st):
+            if st.get("phase") not in ("ESCROW_READY", "CLSAG_SIGNING"):
+                raise core.StateError(f"cannot propose release in phase {st.get('phase')}")
+            if st.get("locked_tx_digest_hex") and st["locked_tx_digest_hex"] != digest:
+                raise core.StateError("PAYOUT_TUPLE_CHANGED: retry mutated locked payout tuple")
+            if st.get("active_attempt_hex") != attempt:
+                if st.get("phase") == "CLSAG_SIGNING" and len(st.get("tx_preprocess", {})) >= 2:
+                    raise core.StateError("another attempt is active")
+                st["active_attempt_hex"] = attempt
+                st["pending_tx_digest_hex"] = digest
+                st["tx_proposal_hex"] = tx_hex
+                st["tx_sha256_hex"] = core.sha256_hex(bytes.fromhex(tx_hex))
+                st["signer_quorum"] = [1, 2]
+                st["tx_preprocess"] = {caller_pid: prep}
+                st["tx_shares"] = {}
             else:
-                if state.get("tx_proposal_hex") and state["tx_proposal_hex"] != tx_hex:
-                    return Response({"error": "conflicting tx for active attempt"}, status=409)
-                existing = state["tx_preprocess"].get(caller_pid)
+                if st.get("tx_proposal_hex") and st["tx_proposal_hex"] != tx_hex:
+                    raise core.StateError("conflicting tx for active attempt")
+                if st.get("pending_tx_digest_hex") and st["pending_tx_digest_hex"] != digest:
+                    raise core.StateError("conflicting digest for active attempt")
+                existing = st["tx_preprocess"].get(caller_pid)
                 if existing and existing != prep:
-                    return Response({"error": "conflicting preprocess for active attempt"}, status=409)
-                state["tx_preprocess"][caller_pid] = prep
-            state["locked_tx_digest_hex"] = digest
-            state["phase"] = "CLSAG_SIGNING"
-            core.bump(state)
-            _save_state(order, state)
+                    raise core.StateError("conflicting preprocess for active attempt")
+                st["tx_preprocess"][caller_pid] = prep
+                if "1" in st["tx_preprocess"] and "2" in st["tx_preprocess"]:
+                    st["locked_tx_digest_hex"] = digest
+            st["phase"] = "CLSAG_SIGNING"
+
+        state, err = _cas_commit(order_id, rev, apply_propose)
+        if err:
+            return err
         return Response(core.public_state(state, caller_pid))
 
 
@@ -458,8 +556,11 @@ class XmrRelaySignatureRoundView(_ParticipantView):
                 return err
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
+            order_err = _check_order_escrow_ready(order, state)
+            if order_err:
+                return order_err
             if state.get("phase") not in ("CLSAG_SIGNING", "DISPUTE"):
                 return Response({"error": f"signing not active in phase {state.get('phase')}"}, status=409)
             try:
@@ -476,18 +577,29 @@ class XmrRelaySignatureRoundView(_ParticipantView):
                 return Response({"error": "provide preprocess_hex and/or share_hex"}, status=400)
             if raw_prep:
                 try:
-                    prep = core.clean_hex(raw_prep, field_name="preprocess_hex")
+                    prep = core.clean_hex(
+                        raw_prep, field_name="preprocess_hex", max_bytes=core.MAX_FRAME_HEX_BYTES
+                    )
                 except core.StateError as exc:
                     return Response({"error": str(exc)}, status=400)
                 existing = state["tx_preprocess"].get(caller_pid)
                 if existing and existing != prep:
                     return Response({"error": "conflicting preprocess for attempt"}, status=409)
                 state["tx_preprocess"][caller_pid] = prep
+                if (
+                    state.get("phase") == "CLSAG_SIGNING"
+                    and "1" in state["tx_preprocess"]
+                    and "2" in state["tx_preprocess"]
+                    and state.get("pending_tx_digest_hex")
+                ):
+                    state["locked_tx_digest_hex"] = state["pending_tx_digest_hex"]
             if raw_share:
                 if len(state["tx_preprocess"]) < 2:
                     return Response({"error": "both preprocess blobs required first"}, status=409)
                 try:
-                    share = core.clean_hex(raw_share, field_name="share_hex")
+                    share = core.clean_hex(
+                        raw_share, field_name="share_hex", max_bytes=core.MAX_FRAME_HEX_BYTES
+                    )
                 except core.StateError as exc:
                     return Response({"error": str(exc)}, status=400)
                 existing = state["tx_shares"].get(caller_pid)
@@ -495,7 +607,10 @@ class XmrRelaySignatureRoundView(_ParticipantView):
                     return Response({"error": "conflicting share for attempt"}, status=409)
                 state["tx_shares"][caller_pid] = share
             core.bump(state)
-            _save_state(order, state)
+            try:
+                _save_state(order, state)
+            except core.ConfigError as exc:
+                return Response({"error": str(exc)}, status=500)
         return Response(core.public_state(state, caller_pid))
 
 
@@ -529,6 +644,9 @@ def _verify_tx(txid_hex: str, tx_hex: Optional[str] = None, broadcast: bool = Fa
             break
     if match is None:
         raise BridgeError("transaction not found on monerod")
+    daemon_hex = str(match.get("as_hex") or "").strip().lower()
+    if tx_hex and daemon_hex and daemon_hex != tx_hex.strip().lower():
+        raise BridgeError("final_tx_hex does not match transaction bytes on monerod")
     if not (match.get("in_pool") is True or int(match.get("block_height", 0) or 0) > 0):
         raise BridgeError("transaction not in pool and not in a block")
 
@@ -542,24 +660,34 @@ class XmrCompleteReleaseView(_ParticipantView):
                 return err
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
-            if state.get("phase") not in ("CLSAG_SIGNING", "DISPUTE", "COMPLETED"):
-                return Response({"error": f"cannot complete in phase {state.get('phase')}"}, status=409)
-            if state.get("phase") == "CLSAG_SIGNING":
-                quorum = [str(q) for q in state.get("signer_quorum", [1, 2])]
-                if not all(q in state.get("tx_preprocess", {}) and q in state.get("tx_shares", {}) for q in quorum):
-                    return Response(
-                        {"error": "both quorum preprocess and share blobs required before completion"},
-                        status=409,
-                    )
             try:
                 txid = core.clean_hex(request.data.get("txid_hex"), 32, "txid_hex")
-                final_tx = core.clean_hex(request.data.get("final_tx_hex"), field_name="final_tx_hex")
+                final_tx = core.clean_hex(
+                    request.data.get("final_tx_hex"),
+                    field_name="final_tx_hex",
+                    max_bytes=core.MAX_TX_HEX_BYTES,
+                )
+            except core.StateError as exc:
+                return Response({"error": str(exc)}, status=400)
+            if state.get("phase") == "COMPLETED":
+                if state.get("final_txid_hex") == txid and state.get("final_tx_hex") == final_tx:
+                    return Response(core.public_state(state, caller_pid))
+                return Response({"error": "order already completed with a fixed transaction"}, status=409)
+            if state.get("phase") != "CLSAG_SIGNING":
+                return Response({"error": f"cannot complete in phase {state.get('phase')}"}, status=409)
+            quorum = [str(q) for q in state.get("signer_quorum", [1, 2])]
+            if not all(q in state.get("tx_preprocess", {}) and q in state.get("tx_shares", {}) for q in quorum):
+                return Response(
+                    {"error": "both quorum preprocess and share blobs required before completion"},
+                    status=409,
+                )
+            try:
+                core.validate_final_tx_against_proposal(final_tx, state.get("tx_proposal_hex", ""))
             except core.StateError as exc:
                 return Response({"error": str(exc)}, status=400)
             broadcast = bool(request.data.get("broadcast", False))
-            snapshot = dict(state)
             rev = int(state.get("revision", 0))
         try:
             _verify_tx(txid, final_tx, broadcast)
@@ -567,30 +695,23 @@ class XmrCompleteReleaseView(_ParticipantView):
             return Response({"error": str(exc)}, status=502)
 
         def apply(st):
-            if int(st.get("revision", 0)) != rev:
-                raise core.StateError("state changed concurrently")
+            if st.get("phase") != "CLSAG_SIGNING":
+                raise core.StateError(f"unexpected phase {st.get('phase')}")
             st["final_txid_hex"] = txid
             st["final_tx_hex"] = final_tx
             st["broadcast_status"] = "OK"
             st["phase"] = "COMPLETED"
 
-        # CAS helper bumps only; do our own revision guard since _buy
-        with transaction.atomic():
-            order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
-            try:
-                cur = _load_state(order)
-            except core.CryptoError as exc:
-                return Response({"error": str(exc)}, status=500)
-            if int(cur.get("revision", 0)) != rev:
-                return Response({"error": "state changed concurrently; retry"}, status=409)
-            apply(cur)
-            core.bump(cur)
-            _save_state(order, cur)
-            state = cur
+        state, err = _cas_commit(order_id, rev, apply)
+        if err:
+            return err
         return Response(core.public_state(state, caller_pid))
 
 
-class XmrDisputeResolveView(_ParticipantView):
+class XmrDisputeResolveView(APIView):
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = []
+
     def post(self, request, order_id: int):
         if not _is_coordinator(request):
             return Response({"error": "coordinator authorization required"}, status=403)
@@ -598,34 +719,37 @@ class XmrDisputeResolveView(_ParticipantView):
             order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
             action = str(request.data.get("action", "")).strip().lower()
             rev = int(state.get("revision", 0))
-            if not state.get("r1"):
+            if not state.get("deposit_address"):
                 return Response({"error": "escrow DKG not finalized"}, status=409)
 
             if action == "open":
+                if state.get("phase") not in ("ESCROW_READY", "CLSAG_SIGNING", "DISPUTE"):
+                    return Response({"error": f"cannot open dispute in phase {state.get('phase')}"}, status=409)
                 try:
                     winner = int(request.data.get("winner_participant_id", 0))
                     attempt = core.clean_hex(request.data.get("attempt_hex"), 8, "attempt_hex")
-                    tx_hex = core.clean_hex(request.data.get("tx_proposal_hex"), field_name="tx_proposal_hex")
+                    tx_hex = core.clean_hex(
+                        request.data.get("tx_proposal_hex"),
+                        field_name="tx_proposal_hex",
+                        max_bytes=core.MAX_TX_HEX_BYTES,
+                    )
                     ruling = request.data.get("ruling")
                     if winner not in (1, 2):
                         raise core.StateError("winner_participant_id must be 1 or 2")
                     if not isinstance(ruling, dict):
                         raise core.StateError("ruling tuple required")
                     ruling_digest = core.tx_lock_digest_from_ruling(ruling).hex()
-                    core.record_dispute_attempt(state, attempt, tx_hex, ruling_digest, winner)
+                    if attempt in state.get("dispute_attempts", {}) or state.get("active_attempt_hex") == attempt:
+                        raise core.StateError("attempt_hex already used; supply a fresh attempt_hex")
+                    nseed = core.nonce_seed(_master_seed(), order_id, attempt, ruling_digest, tx_hex)
+                except core.ConfigError as exc:
+                    return Response({"error": str(exc)}, status=500)
                 except (core.StateError, KeyError, ValueError, TypeError) as exc:
                     return Response({"error": str(exc)}, status=400)
-                if state.get("locked_tx_digest_hex") and state["locked_tx_digest_hex"] != ruling_digest:
-                    return Response({"error": "ruling digest differs from locked tx digest"}, status=409)
-                nseed = core.nonce_seed(_master_seed(), order_id, attempt, ruling_digest, tx_hex)
-                state["phase"] = "INITIALIZING"
-                core.bump(state)
-                _save_state(order, state)
-                rev = state["revision"]
             elif action != "finalize":
                 return Response({"error": "action must be 'open' or 'finalize'"}, status=400)
 
@@ -641,17 +765,17 @@ class XmrDisputeResolveView(_ParticipantView):
                         "txLockDigestHex": ruling_digest,
                     }
                 )["preprocessHex"].lower()
-            except (BridgeError, core.StateError) as exc:
-                _cas_commit(order_id, rev, lambda st: st.update({"phase": "ESCROW_READY"}))
-                return Response({"error": str(exc)}, status=502)
+            except (BridgeError, core.StateError, core.ConfigError) as exc:
+                code = 500 if isinstance(exc, core.ConfigError) else 502
+                return Response({"error": str(exc)}, status=code)
 
             def apply_open(st):
-                if st.get("phase") != "INITIALIZING":
-                    raise core.StateError("unexpected phase")
-                if int(st.get("revision", 0)) != rev:
-                    raise core.StateError("state changed concurrently")
+                if st.get("phase") not in ("ESCROW_READY", "CLSAG_SIGNING", "DISPUTE"):
+                    raise core.StateError(f"cannot open dispute in phase {st.get('phase')}")
+                core.record_dispute_attempt(st, attempt, tx_hex, ruling_digest, winner)
                 st["phase"] = "DISPUTE"
                 st["locked_tx_digest_hex"] = ruling_digest
+                st["pending_tx_digest_hex"] = ruling_digest
                 st["active_attempt_hex"] = attempt
                 st["tx_proposal_hex"] = tx_hex
                 st["tx_sha256_hex"] = core.sha256_hex(bytes.fromhex(tx_hex))
@@ -675,7 +799,7 @@ class XmrDisputeResolveView(_ParticipantView):
             order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
             try:
                 state = _load_state(order)
-            except core.CryptoError as exc:
+            except (core.CryptoError, core.ConfigError) as exc:
                 return Response({"error": str(exc)}, status=500)
             if state.get("phase") != "DISPUTE":
                 return Response({"error": "order is not in DISPUTE"}, status=409)
@@ -692,7 +816,10 @@ class XmrDisputeResolveView(_ParticipantView):
                 return Response({"error": str(exc)}, status=500)
             if wkey not in state["tx_preprocess"] or wkey not in state["tx_shares"]:
                 return Response({"error": "winning participant preprocess/share required"}, status=409)
-            nseed = core.nonce_seed(_master_seed(), order_id, attempt, digest, tx_hex)
+            try:
+                nseed = core.nonce_seed(_master_seed(), order_id, attempt, digest, tx_hex)
+            except core.ConfigError as exc:
+                return Response({"error": str(exc)}, status=500)
             rev = int(state.get("revision", 0))
         try:
             fin = _coord_finalize(order_id, state)
@@ -707,8 +834,9 @@ class XmrDisputeResolveView(_ParticipantView):
                     "shares": [{"participant": winner, "bytesHex": state["tx_shares"][wkey]}],
                 }
             )
-        except (BridgeError, core.StateError) as exc:
-            return Response({"error": str(exc)}, status=502)
+        except (BridgeError, core.StateError, core.ConfigError) as exc:
+            code = 500 if isinstance(exc, core.ConfigError) else 502
+            return Response({"error": str(exc)}, status=code)
         broadcast = bool(request.data.get("broadcast", False))
         try:
             _verify_tx(done["txidHex"].lower(), done["finalTxHex"].lower(), broadcast)
@@ -716,8 +844,8 @@ class XmrDisputeResolveView(_ParticipantView):
             return Response({"error": str(exc)}, status=502)
 
         def apply_final(st):
-            if int(st.get("revision", 0)) != rev:
-                raise core.StateError("state changed concurrently")
+            if st.get("phase") != "DISPUTE":
+                raise core.StateError(f"unexpected phase {st.get('phase')}")
             st["tx_shares"]["3"] = done.get("coordShareHex", "")
             st["final_txid_hex"] = done["txidHex"].lower()
             st["final_tx_hex"] = done["finalTxHex"].lower()
@@ -745,10 +873,8 @@ class XmrEscrowStateView(_ParticipantView):
             return err
         try:
             state = _load_state(order)
-        except core.CryptoError as exc:
+        except (core.CryptoError, core.ConfigError) as exc:
             return Response({"error": str(exc)}, status=500)
-        if not order.xmr_frost_state:
-            state = core.default_state()
         return Response(core.public_state(state, caller_pid))
 
 

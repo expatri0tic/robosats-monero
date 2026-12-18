@@ -28,31 +28,43 @@ const XmrEscrowPanel = ({ orderId, robotToken, authToken, network = 1 }: Props):
         workerRef.current = worker;
         await worker.start();
         const client = new XmrEscrowClient(orderId, robotToken, authToken, worker);
-        let s = await client.registerPin(network);
+        let s = await client.getState();
         if (stopped) return;
         setState(s);
         const me = String(s.caller_participant_id);
+        const myCoordEdge = `${me}->3`;
         let r2Submitted = false;
+        let localDepositAddr = '';
         for (;;) {
           if (stopped) return;
-          if (s.phase === 'AWAITING_PINS' || s.phase === 'INITIALIZING') {
+          const hasMyPin = Boolean(s.peer_pins?.[me] && s.peer_secp?.[me]);
+          const hasMyR2 = r2Submitted || (s.r2_submitted_edges ?? []).includes(myCoordEdge);
+          if (s.phase === 'AWAITING_PINS' && !hasMyPin) {
             s = await client.registerPin(network);
           } else if (s.phase === 'DKG_R1' && !s.r1[me]) {
             s = await client.submitDkgR1(s);
-          } else if (s.phase === 'DKG_R2' && !r2Submitted) {
+          } else if (s.phase === 'DKG_R2' && !hasMyR2) {
             try {
               s = await client.submitDkgR2(s);
               r2Submitted = true;
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
+              if (msg.includes('conflicting R2 blob')) r2Submitted = true;
               if (!msg.includes('conflicting R2 blob')) throw e;
             }
-          } else if (s.phase === 'ESCROW_READY' && !depositAddress) {
+          } else if (
+            (s.phase === 'ESCROW_READY' ||
+              s.phase === 'CLSAG_SIGNING' ||
+              s.phase === 'DISPUTE' ||
+              s.phase === 'COMPLETED') &&
+            !localDepositAddr
+          ) {
             const fin = await client.finalizeDkg(s);
-            if (!stopped) setDepositAddress(fin.depositAddress);
+            localDepositAddr = fin.depositAddress;
+            if (!stopped) setDepositAddress(localDepositAddr);
           }
           if (!stopped) setState(s);
-          if (s.phase === 'ESCROW_READY' && depositAddress) break;
+          if (localDepositAddr) break;
           await sleep(4000);
           s = await client.getState();
         }
@@ -77,20 +89,20 @@ const XmrEscrowPanel = ({ orderId, robotToken, authToken, network = 1 }: Props):
         <Typography variant='subtitle1'>Monero 2-of-3 FROST escrow</Typography>
         {error && <Alert severity='error'>{error}</Alert>}
         {busy && !depositAddress && (
-          <Stack direction='row' spacing={1} alignItems='center'>
+          <Stack direction='row' spacing={1} sx={{ alignItems: 'center' }}>
             <CircularProgress size={16} />
-            <Typography variant='body2'>{state?.phase ?? 'starting signer…'}</Typography>
+            <Typography variant='body2'>{state?.phase ?? 'starting signer...'}</Typography>
           </Stack>
         )}
         {state && (
           <Typography variant='body2'>
-            Role: {state.caller_participant_id === 1 ? 'Maker' : 'Taker'} · Phase: {state.phase}
+            Role: {state.caller_participant_id === 1 ? 'Maker' : 'Taker'} | Phase: {state.phase}
           </Typography>
         )}
         {depositAddress && (
           <>
             <Typography variant='body2'>2-of-3 stagenet deposit address</Typography>
-            <Typography variant='monospace' sx={{ wordBreak: 'break-all' }}>
+            <Typography variant='body2' sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
               {depositAddress}
             </Typography>
             <Typography variant='caption'>

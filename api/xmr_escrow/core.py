@@ -52,8 +52,12 @@ PHASES = (
 VALID_NETWORKS = (0, 1, 2)
 
 STATE_AEAD_VERSION = 1
+R1_PACKET_BYTES = 230
+R1_PACKET_HEX = R1_PACKET_BYTES * 2
 R2_PACKET_BYTES = 100
 R2_PACKET_HEX = R2_PACKET_BYTES * 2
+MAX_TX_HEX_BYTES = 65536
+MAX_FRAME_HEX_BYTES = 4096
 
 
 class ConfigError(RuntimeError):
@@ -68,7 +72,12 @@ class CryptoError(ValueError):
     pass
 
 
-def clean_hex(value: Any, expected_bytes: Optional[int] = None, field_name: str = "hex") -> str:
+def clean_hex(
+    value: Any,
+    expected_bytes: Optional[int] = None,
+    field_name: str = "hex",
+    max_bytes: Optional[int] = None,
+) -> str:
     if not isinstance(value, str) or not value:
         raise StateError(f"{field_name} must be a non-empty hex string")
     norm = value.strip().lower()
@@ -76,6 +85,8 @@ def clean_hex(value: Any, expected_bytes: Optional[int] = None, field_name: str 
         raise StateError(f"{field_name} contains invalid hex characters")
     if expected_bytes is not None and len(norm) != expected_bytes * 2:
         raise StateError(f"{field_name} must be exactly {expected_bytes} bytes")
+    if max_bytes is not None and len(norm) > max_bytes * 2:
+        raise StateError(f"{field_name} exceeds maximum {max_bytes} bytes")
     return norm
 
 
@@ -169,6 +180,7 @@ def default_state(network: int = 1) -> Dict[str, Any]:
         "deposit_address": "",
         "group_pub_hex": "",
         "locked_tx_digest_hex": "",
+        "pending_tx_digest_hex": "",
         "active_attempt_hex": "",
         "tx_sha256_hex": "",
         "tx_proposal_hex": "",
@@ -185,6 +197,25 @@ def default_state(network: int = 1) -> Dict[str, Any]:
 def bump(state: Dict[str, Any]) -> int:
     state["revision"] = int(state.get("revision", 0)) + 1
     return state["revision"]
+
+
+def validate_r1_package(sender: str, packet_hex: Any, expected_pin_hex: str) -> str:
+    """Validate a 2-of-3 ABI v6 R1 packet header and embedded pinned Ed25519 pubkey."""
+    if sender not in ("1", "2"):
+        raise StateError("only Maker(1) or Taker(2) submit R1 packages")
+    blob = clean_hex(packet_hex, R1_PACKET_BYTES, "r1_package_hex")
+    pin = clean_hex(expected_pin_hex, 32, "expected_pin_hex")
+    raw = bytes.fromhex(blob)
+    n_val = int.from_bytes(raw[0:2], "little")
+    t_val = int.from_bytes(raw[2:4], "little")
+    idx_val = int.from_bytes(raw[4:6], "little")
+    if (n_val, t_val, idx_val) != (3, 2, int(sender)):
+        raise StateError("R1 packet header (n, t, index) mismatch")
+    # Layout: 6B header | commits (2*32B) | pok.r (32B) | pok.z (32B) | id_pub (32B) | sig (64B)
+    embedded_pin = raw[134:166].hex()
+    if embedded_pin != pin:
+        raise StateError("R1 packet identity pubkey does not match registered pin")
+    return blob
 
 
 def r2_packet_fields(packet_hex: str) -> Tuple[int, int]:
@@ -319,7 +350,7 @@ def nonce_seed(
     """Deterministic CLSAG nonce seed bound to tx bytes + lock digest."""
     attempt = clean_hex(attempt_hex, 8, "attempt_hex")
     digest = clean_hex(tx_lock_digest_hex, 32, "tx_lock_digest_hex")
-    tx = clean_hex(tx_hex, field_name="tx_proposal_hex")
+    tx = clean_hex(tx_hex, field_name="tx_proposal_hex", max_bytes=MAX_TX_HEX_BYTES)
     tx_hash = sha256_hex(bytes.fromhex(tx))
     msg = f"robosats-xmr-v1|clsag-nonce|{order_id}|{attempt}|{digest}|{tx_hash}"
     return hmac.new(master_seed, msg.encode("ascii"), hashlib.sha256).hexdigest()
@@ -329,7 +360,7 @@ def record_dispute_attempt(
     state: Dict[str, Any], attempt_hex: str, tx_hex: str, tx_lock_digest_hex: str, winner: int
 ) -> None:
     attempt = clean_hex(attempt_hex, 8, "attempt_hex")
-    tx = clean_hex(tx_hex, field_name="tx_proposal_hex")
+    tx = clean_hex(tx_hex, field_name="tx_proposal_hex", max_bytes=MAX_TX_HEX_BYTES)
     digest = clean_hex(tx_lock_digest_hex, 32, "tx_lock_digest_hex")
     attempts = state.setdefault("dispute_attempts", {})
     if attempt in attempts:
@@ -350,9 +381,90 @@ def check_attempt_immutability(
     if state.get("active_attempt_hex") != attempt_hex:
         return
     expected = state.get("tx_sha256_hex", "")
-    got = sha256_hex(bytes.fromhex(clean_hex(tx_hex, field_name="tx_proposal_hex")))
+    got = sha256_hex(
+        bytes.fromhex(clean_hex(tx_hex, field_name="tx_proposal_hex", max_bytes=MAX_TX_HEX_BYTES))
+    )
     if expected and expected != got:
         raise StateError("tx_proposal_hex mutated under active attempt")
+
+
+def _read_varint(buf: bytes, off: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        if off >= len(buf) or shift > 63:
+            raise StateError("malformed VarInt in transaction blob")
+        b = buf[off]
+        off += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            if shift > 0 and (b & 0x7F) == 0:
+                raise StateError("non-canonical VarInt in transaction blob")
+            return val, off
+        shift += 7
+
+
+def validate_final_tx_against_proposal(final_tx_hex: str, proposal_tx_hex: str) -> None:
+    """Parse Monero Transaction::V2 prefix + RingCT header and check parity with SignableTransaction."""
+    raw = bytes.fromhex(clean_hex(final_tx_hex, field_name="final_tx_hex", max_bytes=MAX_TX_HEX_BYTES))
+    prop = bytes.fromhex(clean_hex(proposal_tx_hex, field_name="tx_proposal_hex", max_bytes=MAX_TX_HEX_BYTES))
+    if len(prop) < 35 or prop[0] not in (5, 6):
+        raise StateError("stored tx_proposal_hex has invalid SignableTransaction header")
+    prop_rct = prop[0]
+    prop_n_in, _ = _read_varint(prop, 33)
+
+    off = 0
+    version, off = _read_varint(raw, off)
+    if version != 2:
+        raise StateError("final_tx_hex must be a Monero v2 transaction")
+    _unlock_time, off = _read_varint(raw, off)
+    vin_len, off = _read_varint(raw, off)
+    if vin_len != prop_n_in or vin_len == 0 or vin_len > 8:
+        raise StateError("final_tx_hex input count does not match proposal")
+    key_images = set()
+    for _ in range(vin_len):
+        if off >= len(raw) or raw[off] != 0x02:
+            raise StateError("final_tx_hex input is not txin_to_key (0x02)")
+        off += 1
+        amt, off = _read_varint(raw, off)
+        if amt != 0:
+            raise StateError("RingCT v2 input amount must be 0")
+        ring_len, off = _read_varint(raw, off)
+        if ring_len == 0 or ring_len > 20:
+            raise StateError("final_tx_hex ring length out of range")
+        for _ in range(ring_len):
+            _ofs, off = _read_varint(raw, off)
+        if off + 32 > len(raw):
+            raise StateError("truncated key image in final_tx_hex")
+        ki = raw[off : off + 32]
+        off += 32
+        if ki in key_images:
+            raise StateError("duplicate key image in final_tx_hex")
+        key_images.add(ki)
+    vout_len, off = _read_varint(raw, off)
+    if vout_len < 2 or vout_len > 16:
+        raise StateError("final_tx_hex output count out of range")
+    for _ in range(vout_len):
+        amt, off = _read_varint(raw, off)
+        if amt != 0 or off >= len(raw):
+            raise StateError("invalid RingCT output in final_tx_hex")
+        tag = raw[off]
+        off += 1
+        key_bytes = 32 if tag == 0x02 else (33 if tag == 0x03 else 0)
+        if key_bytes == 0 or off + key_bytes > len(raw):
+            raise StateError("unsupported output tag in final_tx_hex")
+        off += key_bytes
+    extra_len, off = _read_varint(raw, off)
+    if extra_len > 4096 or off + extra_len + 2 > len(raw):
+        raise StateError("invalid extra field or truncated RingCT base in final_tx_hex")
+    off += extra_len
+    rct_type = raw[off]
+    off += 1
+    if rct_type != prop_rct:
+        raise StateError("final_tx_hex RingCT type does not match proposal")
+    txn_fee, _ = _read_varint(raw, off)
+    if txn_fee <= 0:
+        raise StateError("final_tx_hex miner fee must be positive")
 
 
 # ---------------------------------------------------------------------------

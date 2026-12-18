@@ -139,8 +139,12 @@ const OrderPageContent = (): React.JSX.Element => {
   const isXmrOrder =
     typeof currentOrder?.payment_method === 'string' &&
     /(xmr|monero)/i.test(currentOrder.payment_method);
+  const canRunXmrEscrow =
+    Boolean(currentOrder?.is_participant) &&
+    typeof currentOrder?.status === 'number' &&
+    currentOrder.status >= 6;
   const xmrPanel =
-    isXmrOrder && activeSlot?.token && activeRobot?.tokenSHA256 ? (
+    isXmrOrder && canRunXmrEscrow && activeSlot?.token && activeRobot?.tokenSHA256 && currentOrder ? (
       <XmrEscrowPanel
         orderId={currentOrder.id}
         robotToken={activeSlot.token}

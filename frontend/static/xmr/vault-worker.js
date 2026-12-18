@@ -3,6 +3,7 @@ self.fetch = undefined;
 self.WebSocket = undefined;
 self.XMLHttpRequest = undefined;
 self.EventSource = undefined;
+self.BroadcastChannel = undefined;
 
 import { sha256, bytesToHex, utf8Bytes, ed25519GetPublicKey, ed25519Sign } from "./lib/ed25519.mjs";
 import { createSignerAbi } from "./lib/signer_abi.mjs";
@@ -99,6 +100,7 @@ async function initWasm(rawBytes) {
     wasmState.decoyBatchLen = e.probe_decoy_batch(7n, 500n);
 
     const paramsOk =
+      wasmState.abiVersion >= 6 &&
       wasmState.threshold === 2 &&
       wasmState.participants === 3 &&
       wasmState.feeBps === 0;

@@ -14,9 +14,6 @@ if strings "$WASM_OUT" | grep -iE "home/|users/|hermes|ct102" >/dev/null; then
   exit 1
 fi
 
-cp "$WASM_OUT" ../client/monero_2of3.wasm
-echo "Clean WASM copied to ../client/monero_2of3.wasm ($(wc -c < ../client/monero_2of3.wasm) bytes raw)"
-
-if command -v node >/dev/null 2>&1; then
-  node ../scripts/build_manifest.mjs
-fi
+cp "$WASM_OUT" ../monero_2of3.wasm
+cp "$WASM_OUT" ../../frontend/static/xmr/monero_2of3.wasm
+echo "Clean WASM copied to ../monero_2of3.wasm and ../../frontend/static/xmr/monero_2of3.wasm ($(wc -c < ../monero_2of3.wasm) bytes raw)"
