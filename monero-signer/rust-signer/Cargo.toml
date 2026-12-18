@@ -1,0 +1,39 @@
+[package]
+name = "xmr-counter-wasm-signer"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-bindgen wasm32-unknown-unknown 2-of-3 Monero CLSAG/FROST threshold signer & fail-closed decoy selector"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["no-precomputed"]
+no-precomputed = ["monero-wallet/std", "monero-wallet/multisig"]
+
+[dependencies]
+monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false }
+frost = { package = "modular-frost", version = "=0.11.1", default-features = false, features = ["ed25519"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"] }
+dalek-ff-group = { version = "0.5", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+rand_core = { version = "0.6", default-features = false, features = ["std"] }
+rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
+transcript = { package = "flexible-transcript", version = "0.3", default-features = false, features = ["recommended"] }
+zeroize = { version = "1.5", default-features = false, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+frost = { package = "modular-frost", version = "=0.11.1", default-features = false, features = ["ed25519", "tests"] }
+hex = "0.4"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

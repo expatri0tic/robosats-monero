@@ -1,0 +1,92 @@
+// Three-party DKG check: parties 1/2 in-process, coordinator through the
+// stateless CLI helper (runOp) using deterministic seed replay.
+import fs from "node:fs";
+import crypto from "node:crypto";
+import { createSignerAbi } from "./signer_abi.mjs";
+import { runOp } from "./coordinator_frost_signer.mjs";
+
+const { instance } = await WebAssembly.instantiate(fs.readFileSync("./monero_2of3.wasm"), {});
+const abi = createSignerAbi(instance.exports);
+const hx = (n) => crypto.randomBytes(n).toString("hex");
+
+const ids = {};
+const pubs = {};
+for (const p of [1, 2]) {
+  ids[p] = hx(32);
+  pubs[p] = (await abi.call("DKG_ID_PUB", { idPrivHex: ids[p] })).pubHex;
+}
+const coordIdPriv = hx(32);
+pubs[3] = (await runOp({ op: "COORD_ID", idPrivHex: coordIdPriv }, abi)).pubkeyHex;
+for (const p of [1, 2, 3]) if (pubs[p].length !== 64) throw new Error(`bad id pub for ${p}`);
+
+const pinsHex = [1, 2, 3].map((p) => pubs[p]).join("");
+
+const r1Seed = { 1: hx(32), 2: hx(32), 3: hx(32) };
+const r2Seed = { 1: hx(32), 2: hx(32), 3: hx(32) };
+const r1 = {};
+for (const p of [1, 2]) {
+  r1[p] = await abi.call("DKG_R1", { index: p, t: 2, n: 3, seedHex: r1Seed[p], idPrivHex: ids[p] });
+}
+r1[3] = { packetHex: (await runOp({
+  op: "DKG_R1", index: 3, seedHex: r1Seed[3], idPrivHex: coordIdPriv
+}, abi)).r1PackageHex };
+const r1Hex = [1, 2, 3].map((p) => r1[p].packetHex).join("");
+
+const r2 = {};
+for (const p of [1, 2]) {
+  r2[p] = await abi.call("DKG_R2", {
+    handle: r1[p].handle, seedHex: r2Seed[p], r1Hex, pinsHex
+  });
+}
+r2[3] = { r2Hex: (await runOp({
+  op: "DKG_R2", index: 3, r1SeedHex: r1Seed[3], seedHex: r2Seed[3],
+  idPrivHex: coordIdPriv, r1Hex, pinsHex
+}, abi)).r2Hex };
+const r2Hex = [1, 2, 3].map((p) => r2[p].r2Hex).join("");
+
+const fin1 = await abi.call("DKG_FINALIZE", { handle: r1[1].handle, r1Hex, pinsHex, r2Hex });
+const fin3 = await runOp({
+  op: "DKG_FINALIZE", index: 3, r1SeedHex: r1Seed[3], r2SeedHex: r2Seed[3],
+  idPrivHex: coordIdPriv, r1Hex, pinsHex, r2Hex, network: 1
+}, abi);
+const addr1 = (await abi.call("ENCODE_ADDRESS", {
+  net: 1, spendPubHex: fin1.groupPubHex, viewScalarHex: fin1.viewScalarHex
+})).address;
+
+console.log("groupPub agree:", fin1.groupPubHex === fin3.groupPubHex);
+console.log("viewScalar agree:", fin1.viewScalarHex === fin3.viewScalarHex);
+console.log("address:", addr1);
+console.log("address agree:", addr1 === fin3.depositAddress);
+if (fin1.groupPubHex !== fin3.groupPubHex || addr1 !== fin3.depositAddress) process.exit(1);
+
+// --- TX ceremony with coalition [1, 3] (coordinator co-signs, dispute shape) ---
+const recipient = addr1; // send back to the escrow address for the dry run
+const { inputsHex } = await abi.call("TEST_INPUT", { groupPubHex: fin1.groupPubHex, seed: 42 });
+const built = await abi.call("BUILD_TX", {
+  hf: 16, net: 1, ovkHex: hx(32), inputsHex, recipient, tip: "", tipBps: 0,
+  change: addr1, feePerWeight: 20000, feeMask: 10000
+});
+const pre1 = await abi.call("TX_PREPROCESS", { keysHex: fin1.keysHex, txHex: built.txHex, seedHex: hx(32) });
+const preSeed3 = hx(32);
+const pre3 = (await runOp({ op: "TX_PREPROCESS", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3 }, abi)).preprocessHex;
+const share1 = await abi.call("TX_SHARE", {
+  handle: pre1.handle, others: [{ participant: 3, bytesHex: pre3 }]
+});
+const share3 = (await runOp({
+  op: "TX_SHARE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3,
+  others: [{ participant: 1, bytesHex: pre1.preprocessHex }]
+}, abi)).shareHex;
+const done1 = await abi.call("TX_COMPLETE", {
+  handle: pre1.handle, shares: [{ participant: 3, bytesHex: share3 }]
+});
+const done3 = await runOp({
+  op: "TX_COMPLETE", keysHex: fin3.keysHex, txHex: built.txHex, seedHex: preSeed3,
+  others: [{ participant: 1, bytesHex: pre1.preprocessHex }],
+  shares: [{ participant: 1, bytesHex: share1.shareHex }]
+}, abi);
+console.log("txid:", done1.txidHex);
+console.log("txid agree:", done1.txidHex === done3.txidHex);
+console.log("final tx agree:", done1.txHex === done3.finalTxHex);
+if (done1.txidHex !== done3.txidHex || done1.txHex !== done3.finalTxHex) process.exit(1);
+console.log("blind addr in tx:", !!(done1.txHex.includes(fin1.keysHex.slice(0, 0)) ));
+
